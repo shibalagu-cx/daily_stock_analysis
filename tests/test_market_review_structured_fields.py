@@ -78,8 +78,10 @@ def _cn_overview(**overrides):
     base = dict(
         date="2026-06-05",
         indices=[
-            MarketIndex(code="000001", name="上证指数", current=3372.4, change_pct=0.9),
-            MarketIndex(code="399006", name="创业板指", current=2044.1, change_pct=0.7),
+            MarketIndex(code="000001", name="上证指数", current=3372.4, change_pct=0.9,
+                        quality_verification={"status": "verified"}),
+            MarketIndex(code="399006", name="创业板指", current=2044.1, change_pct=0.7,
+                        quality_verification={"status": "verified"}),
         ],
         up_count=1500,
         down_count=3600,
@@ -211,6 +213,20 @@ class TestStructuredAppendixExtraction:
 
 
 class TestPayloadStructuredFields:
+    @pytest.mark.parametrize("quality", [None, {"status": "unverified"}])
+    def test_unverified_indices_override_model_temperature_and_position_advice(self, quality):
+        ma = _make_analyzer(report_text=_appendix_report(FULL_APPENDIX))
+        overview = _cn_overview()
+        overview.indices[0].quality_verification = quality
+        ma.get_market_overview.return_value = overview
+
+        result = ma._run_daily_review_parts()
+
+        assert result.structured_payload["summary"]["temperature"] == 50
+        assert result.structured_payload["summary"]["position_advice"] is None
+        assert result.structured_payload["next_day_plan"]["position_advice"] is None
+        assert "重要市场行情尚未交叉验证" in result.report
+
     def test_full_appendix_populates_all_new_payload_fields(self):
         ma = _make_analyzer(report_text=_appendix_report(FULL_APPENDIX))
 
@@ -468,7 +484,8 @@ class TestPayloadStructuredFields:
         ma.config.report_language = "en"
         overview = MarketOverview(
             date="2026-06-05",
-            indices=[MarketIndex(code="SPX", name="S&P 500", current=5200.0, change_pct=0.6)],
+            indices=[MarketIndex(code="SPX", name="S&P 500", current=5200.0, change_pct=0.6,
+                                 quality_verification={"status": "verified"})],
         )
         ma.get_market_overview = MagicMock(return_value=overview)
 

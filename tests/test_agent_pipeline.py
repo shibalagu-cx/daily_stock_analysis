@@ -21,6 +21,8 @@ from unittest.mock import MagicMock, patch, PropertyMock
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any
 
+from data_provider.realtime_types import UnifiedRealtimeQuote
+
 from tests.litellm_stub import ensure_litellm_stub
 
 ensure_litellm_stub()
@@ -1763,7 +1765,9 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
                 report_type=ReportType.SIMPLE,
                 query_id="q-review-hold-to-buy",
                 stock_name="贵州茅台",
-                realtime_quote=None,
+                realtime_quote=UnifiedRealtimeQuote(
+                    code="600519", quality_verification={"status": "verified"},
+                ),
                 chip_data=None,
             )
 
@@ -1875,7 +1879,9 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
                 report_type=ReportType.SIMPLE,
                 query_id="q-review-ambiguous-action",
                 stock_name="贵州茅台",
-                realtime_quote=None,
+                realtime_quote=UnifiedRealtimeQuote(
+                    code="600519", quality_verification={"status": "verified"},
+                ),
                 chip_data=None,
             )
 
@@ -2082,7 +2088,10 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
                 report_type=ReportType.SIMPLE,
                 query_id="q-agent-stability",
                 stock_name="恩捷股份",
-                realtime_quote={"price": 30.4, "change_pct": -2.1},
+                realtime_quote=UnifiedRealtimeQuote(
+                    code="002812", price=30.4, change_pct=-2.1,
+                    quality_verification={"status": "verified"},
+                ),
                 chip_data=None,
                 fundamental_context=fundamental_context,
                 trend_result=trend_result,
@@ -2218,7 +2227,9 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
                 report_type=ReportType.SIMPLE,
                 query_id="q-agent-phase-integrity",
                 stock_name="贵州茅台",
-                realtime_quote=None,
+                realtime_quote=UnifiedRealtimeQuote(
+                    code="600519", quality_verification={"status": "verified"},
+                ),
                 chip_data=None,
                 market_phase_context=phase_context,
                 market_phase_summary=phase_summary,

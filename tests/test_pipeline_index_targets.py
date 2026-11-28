@@ -24,6 +24,7 @@ import unittest
 from datetime import date, datetime, timezone
 from unittest.mock import MagicMock, patch
 
+from data_provider.realtime_types import UnifiedRealtimeQuote
 from src.analyzer import AnalysisResult
 from src.config import Config
 from src.core.pipeline import StockAnalysisPipeline, INDEX_SKIP_MODULES
@@ -428,6 +429,11 @@ class PipelineSniperSanityTestCase(unittest.TestCase):
             with self.subTest(agent_mode=agent_mode):
                 code = "sh000016"
                 pipeline = _analysis_pipeline(code, "上证50")
+                pipeline.config.enable_realtime_quote = True
+                pipeline.fetcher_manager.get_realtime_quote.return_value = UnifiedRealtimeQuote(
+                    code=code, name="上证50", price=100.0,
+                    quality_verification={"status": "verified"},
+                )
                 pipeline.config.agent_mode = agent_mode
                 pipeline.config.report_integrity_enabled = False
                 pipeline._refresh_decision_action_for_final_result = (
