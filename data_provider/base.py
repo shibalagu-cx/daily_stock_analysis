@@ -2474,8 +2474,12 @@ class DataFetcherManager:
         return mapping.get(fetcher_name, fetcher_name.replace("Fetcher", "").lower())
 
     def validate_quote_data(self, stock_code: str, quote):
-        """Cross-check one backup with a bounded call; retain uncertainty on failure."""
-        from src.core.trading_calendar import build_market_phase_context, get_market_for_stock, get_market_now
+        """Reuse acquired feeds first, then try backups within one two-second budget."""
+        from src.core.trading_calendar import (
+            build_market_phase_context, get_market_for_stock, get_market_now,
+            _session_open_close_for_today,
+        )
+        from .realtime_types import quote_source_identity
         from src.services.quote_validation import assess_quote, compare_quotes
 
         if quote is None:
@@ -2484,31 +2488,74 @@ class DataFetcherManager:
         now = get_market_now(market)
         phase = build_market_phase_context(market=market, current_time=now)
         session = phase.effective_daily_bar_date if phase.phase in {"premarket", "non_trading"} else phase.session_date
-        quality = assess_quote(quote, session_date=session.isoformat(), now=now)
+        session_close = None
+        if phase.phase in {"premarket", "postmarket", "non_trading"}:
+            try:
+                _, session_close = _session_open_close_for_today(
+                    market, now.replace(year=session.year, month=session.month, day=session.day),
+                )
+            except Exception as exc:
+                logger.warning("Quote session close unavailable for %s: %s", stock_code, type(exc).__name__)
+        check = lambda q: assess_quote(q, session_date=session.isoformat(), now=now, session_close=session_close,
+                                      max_age_seconds=600, require_timestamp=True)
+        quality = check(quote)
         if phase.is_trading_day is None:
             quality["issues"].append("calendar_unverified")
-        for fetcher in self._get_fetchers_snapshot():
-            if not callable(getattr(fetcher, "get_realtime_quote", None)):
-                continue
-            # Compare a separate provider, never a second read of the primary cache.
-            primary_name = str(getattr(getattr(quote, "source", None), "value", getattr(quote, "source", ""))).lower()
-            if primary_name and primary_name.replace("_", "") in fetcher.name.lower():
-                continue
-            backup, err, _ = self._run_with_timeout(
-                lambda f=fetcher: f.get_realtime_quote(stock_code), 2.0, "quote_cross_check",
-                quarantine_key=(fetcher.name, "quote_cross_check"),
-            )
-            if (backup is not None
-                    and normalize_stock_code(str(getattr(backup, "code", ""))) == normalize_stock_code(stock_code)
-                    and getattr(backup, "source", None) != getattr(quote, "source", None)):
-                backup_quality = assess_quote(backup, session_date=session.isoformat(), now=now)
-                quality = compare_quotes(quote, backup, quality, backup_quality)
-                quality["backup_source"] = fetcher.name
-            elif err:
-                quality["backup_error"] = "unavailable_or_timeout"
-            break
+        primary_source = quote_source_identity(quote)
+        if not primary_source:
+            quality["issues"].append("missing_provider_source")
+        attempts = []
+
+        def compare(backup, label):
+            nonlocal quality
+            identity = quote_source_identity(backup) if backup is not None else ""
+            if backup is None or not identity or identity == primary_source:
+                attempts.append({"source": label, "issues": ["unavailable_or_same_feed"]})
+                return False
+            if normalize_stock_code(str(getattr(backup, "code", ""))) != normalize_stock_code(stock_code):
+                attempts.append({"source": label, "issues": ["wrong_stock_code"]})
+                return False
+            backup_quality = check(backup)
+            attempts.append({"source": identity, "issues": backup_quality["issues"]})
+            quality = compare_quotes(quote, backup, quality, backup_quality)
+            quality["backup_source"] = identity
+            return quality["status"] == "verified"
+
+        acquired = getattr(quote, "_validation_candidates", None)
+        acquired = acquired if isinstance(acquired, list) else []
+        verified = any(compare(backup, "acquired") for backup in acquired)
+        if not verified:
+            deadline = time.monotonic() + 2.0
+            primary_wrapper = getattr(getattr(quote, "source", None), "value", "")
+            fetchers = sorted(self._get_fetchers_snapshot(), key=lambda f: (
+                f.name == "EfinanceFetcher", f.name != "AkshareFetcher",
+            ))
+            for fetcher in fetchers:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if not callable(getattr(fetcher, "get_realtime_quote", None)):
+                    continue
+                if primary_wrapper and primary_wrapper.replace("_", "") in fetcher.name.lower():
+                    continue
+                kwargs = {"source": "sina" if primary_source == "tencent" else "tencent"} if fetcher.name == "AkshareFetcher" else {}
+                backup, err, _ = self._run_with_timeout(
+                    lambda f=fetcher, kw=kwargs: self._call_fetcher_method(f, "get_realtime_quote", stock_code, **kw),
+                    min(1.0, remaining), "quote_cross_check",
+                    quarantine_key=(fetcher.name, "quote_cross_check"),
+                )
+                if err:
+                    attempts.append({"source": fetcher.name, "issues": ["unavailable_or_timeout"]})
+                    continue
+                if compare(backup, fetcher.name):
+                    break
+        quality["source"] = primary_source
+        quality["attempts"] = attempts
+        if quality["status"] != "verified" and not quality["issues"]:
+            quality["issues"].append("no_verified_independent_backup")
         quote.quality_verification = quality
-        logger.info("Quote validation stock=%s status=%s issues=%s", stock_code, quality["status"], quality["issues"])
+        logger.info("Quote validation stock=%s status=%s session=%s source=%s issues=%s backups=%s",
+                    stock_code, quality["status"], session, primary_source, quality["issues"], attempts)
         return quality
 
     def _enrich_realtime_quote(
@@ -2929,6 +2976,19 @@ class DataFetcherManager:
         Copy non-None fields from *secondary* into *primary* where
         *primary* has None. Returns list of field names that were filled.
         """
+        # Preserve the independent quote before copying supplementary fields.
+        # Verification needs its own prices and provider time, not a merged view.
+        from copy import copy
+        from .realtime_types import quote_source_identity
+        candidates = getattr(primary, "_validation_candidates", None)
+        candidates = candidates if isinstance(candidates, list) else []
+        identity = quote_source_identity(secondary)
+        if identity and identity != quote_source_identity(primary):
+            primary._validation_candidates = [q for q in candidates if quote_source_identity(q) != identity] + [copy(secondary)]
+        primary_date = getattr(primary, "quote_date", None)
+        secondary_date = getattr(secondary, "quote_date", None)
+        if isinstance(primary_date, str) and isinstance(secondary_date, str) and primary_date and secondary_date and primary_date != secondary_date:
+            return []
         filled = []
         for f in cls._SUPPLEMENT_FIELDS:
             if getattr(primary, f, None) is None:

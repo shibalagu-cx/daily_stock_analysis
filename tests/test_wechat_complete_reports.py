@@ -72,7 +72,8 @@ def test_appendix_hidden_only_in_public_copy():
 
 
 @pytest.mark.parametrize("method", ["generate_wechat_dashboard", "generate_single_stock_report"])
-def test_report_fields_and_all_list_items_are_complete(method):
+@pytest.mark.parametrize("renderer", [False, True])
+def test_report_fields_and_all_list_items_are_complete(method, renderer):
     long = "这是应当完整保留的中文信息。" * 15 + "结尾不得丢失。"
     result = AnalysisResult(code="600519", name="测试股票", sentiment_score=50, trend_prediction="震荡", operation_advice="观望", dashboard={
         "core_conclusion": {"one_sentence": long, "position_advice": {"no_position": long, "has_position": long}},
@@ -81,7 +82,9 @@ def test_report_fields_and_all_list_items_are_complete(method):
         "battle_plan": {"sniper_points": {"ideal_buy": long, "stop_loss": long, "take_profit": long}},
     })
     before = copy.deepcopy(result.dashboard)
-    with patch("src.notification.get_config", return_value=Config(stock_list=[])):
+    config = Config(stock_list=[], report_renderer_enabled=renderer)
+    with patch("src.notification.get_config", return_value=config), \
+            patch("src.services.report_renderer.get_config", return_value=config):
         service = NotificationService()
         report = getattr(service, method)([result] if method == "generate_wechat_dashboard" else result)
     assert long in report and long + "4" in report
@@ -97,3 +100,37 @@ def test_legacy_wechat_summary_preserves_complete_reasons_and_risks():
     with patch("src.notification.get_config", return_value=Config(stock_list=[])):
         report = NotificationService().generate_wechat_summary([result])
     assert report.count(long) == 3
+
+
+@pytest.mark.parametrize("renderer", [False, True])
+@pytest.mark.parametrize("method", ["generate_wechat_dashboard", "generate_single_stock_report"])
+def test_unverified_report_has_one_notice_preserves_sources_and_raw_response(method, renderer):
+    from types import SimpleNamespace
+    from src.services.quote_validation import guard_unverified_result
+
+    result = AnalysisResult(code="600519", name="离线样本", sentiment_score=99, trend_prediction="震荡",
+                            operation_advice="买入", raw_response="original offline model output", dashboard={
+        "battle_plan": {"sniper_points": {"ideal_buy": "100元"}},
+        "core_conclusion": {"position_advice": {"no_position": "买入80%"}},
+        "news_sources": [{"title": "原始公告标题", "url": "https://example.com/report(1)",
+                          "source": "原始公告来源", "published_date": "2026-11-27", "dimension": "announcements"},
+                         {"title": "历史财报背景", "url": "https://example.com/financial",
+                          "source": "财报来源", "published_date": None, "dimension": "earnings"}],
+    })
+    quote = SimpleNamespace(quality_verification={"status": "unverified", "session_date": "2026-11-27",
+                            "source": "sina", "issues": ["missing_provider_timestamp"]})
+    guard_unverified_result(result, quote)
+    before = copy.deepcopy(result.to_dict())
+    config = Config(stock_list=[], report_renderer_enabled=renderer)
+    with patch("src.notification.get_config", return_value=config), \
+            patch("src.services.report_renderer.get_config", return_value=config):
+        service = NotificationService()
+        report = getattr(service, method)([result] if method == "generate_wechat_dashboard" else result)
+    assert report.count(result.analysis_summary) == 1
+    assert "100元" not in report and "80%" not in report
+    assert "原始公告来源" in report and "2026-11-27" in report
+    assert "https://example.com/report%281%29" in report
+    assert "发布日期未知" in report and "研报/业绩背景" in report
+    assert "上游行情时间缺失" in report
+    assert result.to_dict() == before
+    assert result.raw_response == "original offline model output"

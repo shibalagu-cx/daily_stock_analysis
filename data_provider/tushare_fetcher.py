@@ -35,7 +35,7 @@ from tenacity import (
 )
 
 from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS,is_bse_code, is_st_stock, is_kc_cy_stock, normalize_stock_code, _is_hk_market
-from .realtime_types import UnifiedRealtimeQuote, ChipDistribution
+from .realtime_types import UnifiedRealtimeQuote, ChipDistribution, provider_session_metadata
 from src.config import get_config
 from src.core.trading_calendar import get_effective_trading_date
 import os
@@ -184,6 +184,10 @@ def is_tushare_rate_limit_message(message: str) -> bool:
 def is_tushare_permission_message(message: str, *, code: Optional[int] = None) -> bool:
     """Return True when a Tushare response indicates missing endpoint permission or points."""
     text = str(message or "").strip()
+    if any(pattern in text.lower() for pattern in (
+        "请指定正确的接口名", "接口不存在", "invalid api name", "unknown api", "api not found",
+    )):
+        return False
     if text and any(pattern in text.lower() for pattern in _RATE_LIMIT_PATTERNS):
         return False
     if code in _PERMISSION_DENIED_CODES:
@@ -1037,7 +1041,7 @@ class TushareFetcher(BaseFetcher):
         获取实时行情
 
         策略：
-        1. 优先尝试 Pro 接口（需要2000积分）：数据全，稳定性高
+        1. 优先尝试官方 rt_k 接口（需单独开通权限）
         2. 失败降级到旧版接口：门槛低，数据较少
 
         Args:
@@ -1064,25 +1068,39 @@ class TushareFetcher(BaseFetcher):
         # 尝试 Pro 接口（若此前已确认无权限则直接跳过，不占用限流配额）
         try:
             ts_code = self._convert_stock_code(stock_code)
-            df = self._invoke_pro_api("quotation", ts_code=ts_code)
+            df = self._invoke_pro_api(
+                "rt_k", ts_code=ts_code,
+                fields="ts_code,name,pre_close,high,open,low,close,vol,amount,trade_time",
+            )
 
             if df is not None and not df.empty:
                 row = df.iloc[0]
+                returned_code = str(row.get('ts_code', '')).strip().upper()
+                if returned_code != ts_code:
+                    raise DataFetchError("Tushare rt_k returned another or missing stock identity")
+                metadata = provider_session_metadata(timestamp_value=row.get('trade_time'))
+                if not metadata.get("provider_timestamp"):
+                    raise DataFetchError("Tushare rt_k returned no provider timestamp")
+                price = safe_float(row.get('close'))
+                pre_close = safe_float(row.get('pre_close'))
+                if price is None or price <= 0 or pre_close is None or pre_close <= 0:
+                    raise DataFetchError("Tushare rt_k returned incomplete prices")
                 logger.debug(f"Tushare Pro realtime quote fetched successfully: {stock_code}")
 
                 return UnifiedRealtimeQuote(
                     code=normalized_code,
                     name=str(row.get('name', '')),
                     source=RealtimeSource.TUSHARE,
-                    price=safe_float(row.get('price')),
-                    change_pct=safe_float(row.get('pct_chg')),  # Pro 接口通常直接返回涨跌幅
-                    change_amount=safe_float(row.get('change')),
+                    **metadata,
+                    price=price,
+                    change_pct=round((price / pre_close - 1) * 100, 2),
+                    change_amount=price - pre_close,
                     volume=safe_int(row.get('vol')),
                     amount=safe_float(row.get('amount')),
                     high=safe_float(row.get('high')),
                     low=safe_float(row.get('low')),
                     open_price=safe_float(row.get('open')),
-                    pre_close=safe_float(row.get('pre_close')),
+                    pre_close=pre_close,
                     turnover_rate=safe_float(row.get('turnover_ratio')), # Pro 接口可能有换手率
                     pe_ratio=safe_float(row.get('pe')),
                     pb_ratio=safe_float(row.get('pb')),
@@ -1090,7 +1108,7 @@ class TushareFetcher(BaseFetcher):
                 )
         except Exception as e:
             # 仅记录调试日志，不报错，继续尝试降级
-            logger.debug(f"Tushare Pro realtime quote unavailable (possibly insufficient points): {e}")
+            logger.info("Tushare rt_k unavailable stock=%s reason=%s; trying legacy quote", stock_code, type(e).__name__)
 
         # 降级：尝试旧版接口
         try:
@@ -1116,7 +1134,7 @@ class TushareFetcher(BaseFetcher):
             change_pct = (change_amount / pre_close) * 100
 
             raw_volume = safe_int(row.get('volume'))
-            volume = raw_volume // 100 if raw_volume is not None else None
+            volume = raw_volume
             raw_name = row.get('name')
             name = "" if pd.isna(raw_name) else str(raw_name)
 
@@ -1125,10 +1143,12 @@ class TushareFetcher(BaseFetcher):
                 code=normalized_code,
                 name=name,
                 source=RealtimeSource.TUSHARE,
+                upstream_source="sina",
+                **provider_session_metadata(date_value=row.get('date'), time_value=row.get('time')),
                 price=price,
                 change_pct=round(change_pct, 2),
                 change_amount=round(change_amount, 2),
-                volume=volume,  # 转换为手
+                volume=volume,  # Legacy Sina volume is already in shares.
                 amount=safe_float(row.get('amount')),
                 high=safe_float(row.get('high')),
                 low=safe_float(row.get('low')),

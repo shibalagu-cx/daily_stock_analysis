@@ -50,7 +50,7 @@ from src.report_language import (
     localize_trend_prediction,
     normalize_report_language,
 )
-from src.search_service import SearchService
+from src.search_service import SearchService, collect_news_sources
 from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt_section
 from src.analysis_context_pack_overview import render_analysis_context_pack_overview
 from src.market_phase_summary import MARKET_PHASE_SUMMARY_KEY, render_market_phase_summary
@@ -910,6 +910,7 @@ class StockAnalysisPipeline:
 
             # Step 4: 多维度情报搜索（最新消息+风险排查+业绩预期）
             news_context = None
+            news_sources = []
             persisted_intelligence_context = self._load_persisted_intelligence_context(
                 code=code,
                 stock_name=stock_name,
@@ -940,6 +941,7 @@ class StockAnalysisPipeline:
 
                 # 格式化情报报告
                 if intel_results:
+                    news_sources = collect_news_sources(intel_results)
                     news_context = self.search_service.format_intel_report(intel_results, stock_name)
                     total_results = sum(
                         len(r.results) for r in intel_results.values() if r.success
@@ -1201,6 +1203,10 @@ class StockAnalysisPipeline:
 
             if result:
                 guard_unverified_result(result, realtime_quote)
+                if news_sources or isinstance(getattr(result, "dashboard", None), dict):
+                    if not isinstance(result.dashboard, dict):
+                        result.dashboard = {}
+                    result.dashboard["news_sources"] = news_sources
                 self._append_daily_data_source(result, context, analysis_target)
 
             # Step 8: 保存分析历史记录
@@ -1951,6 +1957,10 @@ class StockAnalysisPipeline:
             # 三态计数取自 Agent 实际消费的搜索工具结果：渠道不可用为 None（未执行
             # 检索），渠道可用则从 0 起步、拿到多少算多少。
             if result is not None and news_evidence is not None:
+                if news_evidence.sources or isinstance(getattr(result, "dashboard", None), dict):
+                    if not isinstance(result.dashboard, dict):
+                        result.dashboard = {}
+                    result.dashboard["news_sources"] = news_evidence.sources
                 result.news_result_count = news_evidence.resolve(
                     search_available=bool(
                         self.search_service is not None

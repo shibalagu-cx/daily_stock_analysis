@@ -47,6 +47,8 @@ from src.data.stock_mapping import (
 from src.services.run_diagnostics import record_provider_run, record_provider_run_started
 
 logger = logging.getLogger(__name__)
+INTEL_REPORT_RESULTS_PER_DIMENSION = 4
+INTEL_REPORT_DIMENSIONS = ("latest_news", "announcements", "market_analysis", "risk_check", "earnings", "industry")
 
 _SEARCH_TIMEOUT_PROCESS_START_METHOD = "spawn"
 _SEARCH_TIMEOUT_PROCESS_JOIN_GRACE_SECONDS = 1.0
@@ -289,6 +291,39 @@ class SearchResponse:
             lines.append(f"\n{i}. {result.to_text()}")
         
         return "\n".join(lines)
+
+
+def collect_news_sources(intel_results: Dict[str, SearchResponse], *,
+                         max_results_per_dimension=INTEL_REPORT_RESULTS_PER_DIMENSION) -> List[Dict[str, Any]]:
+    """Copy source metadata from retrieved evidence, never from generated prose."""
+    sources, seen = [], set()
+    for dimension, response in intel_results.items():
+        if dimension not in INTEL_REPORT_DIMENSIONS:
+            continue
+        if not response or not response.success or not isinstance(response.results, (list, tuple)):
+            continue
+        items = response.results if max_results_per_dimension is None else response.results[:max_results_per_dimension]
+        for item in items:
+            url = getattr(item, "url", None)
+            if not isinstance(url, str) or any(ord(char) < 32 for char in url):
+                continue
+            try:
+                parsed = urlparse(url)
+                if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
+                    continue
+                query = tuple(sorted((k, v) for k, v in parse_qsl(parsed.query)
+                                     if not k.lower().startswith("utm_") and k.lower() not in {"spm", "from"}))
+                key = (parsed.netloc.lower(), parsed.path.rstrip("/"), query)
+            except ValueError:
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            sources.append({"title": getattr(item, "title", ""), "url": url,
+                            "source": getattr(item, "source", ""),
+                            "published_date": getattr(item, "published_date", None),
+                            "dimension": dimension})
+    return sources
 
 
 class BaseSearchProvider(ABC):
@@ -4907,7 +4942,7 @@ class SearchService:
         lines = [f"【{stock_name} 情报搜索结果】"]
         
         # 维度展示顺序
-        display_order = ['latest_news', 'announcements', 'market_analysis', 'risk_check', 'earnings', 'industry']
+        display_order = INTEL_REPORT_DIMENSIONS
 
         dim_labels = {
             'latest_news': '📰 最新消息',
@@ -4930,7 +4965,7 @@ class SearchService:
             lines.append(f"\n{dim_desc} (来源: {resp.provider}):")
             if resp.success and resp.results:
                 # 增加显示条数
-                for i, r in enumerate(resp.results[:4], 1):
+                for i, r in enumerate(resp.results[:INTEL_REPORT_RESULTS_PER_DIMENSION], 1):
                     if r.published_date:
                         pub_date = SearchService._normalize_news_publish_date(r.published_date)
                         if pub_date is not None:
@@ -4949,6 +4984,7 @@ class SearchService:
                     else:
                         date_str = " [日期未知·勿作短期催化]"
                     lines.append(f"  {i}. {r.title}{date_str}")
+                    lines.append(f"     原始来源: {r.source} | 原文链接: {r.url}")
                     # 如果摘要太短，可能信息量不足
                     snippet = r.snippet[:150] if len(r.snippet) > 20 else r.snippet
                     lines.append(f"     {snippet}...")

@@ -337,6 +337,63 @@ def chunk_content_by_sentences(content: str, max_bytes: int) -> List[str]:
     return [chunk + _page_marker(i, len(chunks)) for i, chunk in enumerate(chunks)]
 
 
+def format_report_evidence(result, language="zh") -> str:
+    """Render verified runtime provenance; do not extract citations from AI prose."""
+    from urllib.parse import quote, urlparse, parse_qsl
+
+    dashboard = getattr(result, "dashboard", None)
+    if not isinstance(dashboard, dict):
+        return ""
+    english = language != "zh"
+    lines = []
+    quality = dashboard.get("quote_validation")
+    if isinstance(quality, dict) and quality.get("session_date"):
+        label = "Quote session / feed" if english else "行情交易日 / 数据源"
+        lines.append(f"📅 {label}: {quality['session_date']} / {quality.get('source') or 'N/A'}")
+        if quality.get("status") != "verified":
+            reasons = {
+                "missing_provider_date": "上游行情日期缺失", "missing_provider_timestamp": "上游行情时间缺失",
+                "wrong_trading_session": "行情交易日不匹配", "stale_quote": "行情尚未更新至有效时点",
+                "backup_source_disagreement": "备用来源行情不一致", "calendar_unverified": "交易日历未确认",
+                "no_verified_independent_backup": "备用来源未完成交叉验证",
+            }
+            message = ("; ".join(quality.get("issues") or ["unverified"]) if english else
+                       "；".join(dict.fromkeys(reasons.get(issue, "行情信息不完整") for issue in quality.get("issues", []))))
+            lines.append(f"⚠️ {'Validation' if english else '验证状态'}: {message or ('unverified' if english else '未验证')}")
+    references = []
+    seen = set()
+    for item in dashboard.get("news_sources") or []:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        if not isinstance(url, str) or any(ord(c) < 32 for c in url):
+            continue
+        try:
+            parsed = urlparse(url)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
+                continue
+            key = (parsed.netloc.lower(), parsed.path.rstrip("/"),
+                   tuple(sorted((k, v) for k, v in parse_qsl(parsed.query)
+                                if not k.lower().startswith("utm_") and k.lower() not in {"spm", "from"})))
+        except ValueError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        def escape(value):
+            return re.sub(r"([\\\[\]*_`])", r"\\\1", " ".join(str(value or "").split()))
+        background = item.get("dimension") in {"market_analysis", "earnings"}
+        kind = ("Research/earnings background" if english else "研报/业绩背景") if background else ("News/announcement" if english else "新闻/公告")
+        if item.get("dimension") == "industry":
+            kind = "Industry background" if english else "行业背景"
+        date_text = item.get("published_date") or ("Date unknown" if english else "发布日期未知")
+        safe_url = quote(url, safe=":/?&=%#@+;,$!~*")
+        references.append(f"- [{escape(item.get('title') or url)}]({safe_url}) — {escape(item.get('source')) or 'N/A'} | {escape(date_text)} | {kind}")
+    if references:
+        lines.extend(["", "🔗 " + ("Retrieved sources" if english else "检索来源"), *references])
+    return "\n".join(lines)
+
+
 def strip_markdown_reference_definitions(markdown_text: str) -> str:
     """Strip Markdown reference-definition lines while preserving the rest."""
 

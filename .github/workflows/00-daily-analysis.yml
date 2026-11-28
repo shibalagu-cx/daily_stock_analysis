@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: '运行模式'
+        description: '运行模式（full=个股+大盘；stocks-only不生成大盘）'
         required: true
         default: 'full'
         type: choice
@@ -586,6 +586,7 @@ jobs:
           if [ "$MODE" = "market-only" ]; then
             python main.py --market-review $FORCE_RUN_ARG
           elif [ "$MODE" = "stocks-only" ]; then
+            echo "ℹ️ stocks-only：本次只生成个股报告，不执行大盘复盘；单测大盘请选择 market-only"
             python main.py --no-market-review $FORCE_RUN_ARG
           else
             python main.py $FORCE_RUN_ARG

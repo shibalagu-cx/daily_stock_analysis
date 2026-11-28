@@ -247,6 +247,10 @@
 *📋 {{ labels.data_sources_label }}：{{ result.data_sources|trim }}*
 {% endif %}
 
+{% if e.report_evidence %}
+{{ e.report_evidence }}
+{% endif %}
+
 ---
 {% endfor %}
 {% endif %}

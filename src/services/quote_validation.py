@@ -11,7 +11,8 @@ def number(value):
         return None
 
 
-def assess_quote(quote, *, session_date, now):
+def assess_quote(quote, *, session_date, now, session_close=None, max_age_seconds=None, require_timestamp=False):
+    """Check day/price integrity; feed verification also requires timestamp freshness."""
     issues = []
     price = number(getattr(quote, "price", None))
     change = number(getattr(quote, "change_pct", None))
@@ -26,6 +27,7 @@ def assess_quote(quote, *, session_date, now):
         if abs((price / previous - 1) * 100 - change) > 0.3:
             issues.append("inconsistent_change_pct")
     dates = []
+    provider_dt = None
     for attr in ("quote_date", "provider_timestamp", "trade_date", "session_date"):
         raw = getattr(quote, attr, None)
         if not raw:
@@ -34,21 +36,43 @@ def assess_quote(quote, *, session_date, now):
             dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
             if dt.tzinfo and now.tzinfo:
                 dt = dt.astimezone(now.tzinfo)
+            elif dt.tzinfo:
+                if require_timestamp:
+                    issues.append("unknown_market_timezone")
+                dt = dt.replace(tzinfo=None)
+            elif now.tzinfo:
+                dt = dt.replace(tzinfo=now.tzinfo)
             dates.append(dt.date().isoformat())
-            if attr == "provider_timestamp" and dt.replace(tzinfo=None) > now.replace(tzinfo=None) + timedelta(minutes=5):
-                issues.append("future_timestamp")
+            if attr == "provider_timestamp":
+                provider_dt = dt
+                if dt.replace(tzinfo=None) > now.replace(tzinfo=None) + timedelta(minutes=5):
+                    issues.append("future_timestamp")
         except (TypeError, ValueError):
             issues.append("invalid_provider_date")
     if not dates:
         issues.append("missing_provider_date")
     elif any(day != session_date for day in dates):
         issues.append("wrong_trading_session")
-    if getattr(quote, "is_stale", False):
+    if require_timestamp and provider_dt is None:
+        issues.append("missing_provider_timestamp")
+    # A completed session is reusable after hours only when the provider time
+    # reaches the exchange close. An intraday snapshot from that day is not enough.
+    closed_snapshot = bool(
+        provider_dt is not None and session_close is not None
+        and dates and all(day == session_date for day in dates)
+        and provider_dt >= session_close - timedelta(seconds=60)
+        and provider_dt <= now
+    )
+    old = max_age_seconds is not None and provider_dt is not None and (now - provider_dt).total_seconds() > max_age_seconds
+    if (getattr(quote, "is_stale", False) or old) and not closed_snapshot:
         issues.append("stale_quote")
     high, low = number(getattr(quote, "high", None)), number(getattr(quote, "low", None))
     if high is not None and low is not None and (high < low or (price and not low <= price <= high)):
         issues.append("invalid_ohlc")
-    return {"status": "unverified", "issues": issues, "session_date": session_date}
+    return {"status": "unverified", "issues": issues, "session_date": session_date,
+            "quote_date": getattr(quote, "quote_date", None),
+            "provider_timestamp": getattr(quote, "provider_timestamp", None),
+            "closed_session_snapshot": closed_snapshot}
 
 
 def compare_quotes(primary, secondary, primary_quality, secondary_quality):
@@ -90,13 +114,12 @@ def guard_unverified_result(result, quote):
     if not isinstance(core, dict):
         core = {}
         dashboard["core_conclusion"] = core
-    core.update(one_sentence=reason, signal_type=result.operation_advice,
-                position_advice={"no_position": reason, "has_position": reason})
+    core.update(one_sentence=reason, signal_type=result.operation_advice, position_advice={})
     battle = dashboard.get("battle_plan")
     if not isinstance(battle, dict):
         battle = {}
         dashboard["battle_plan"] = battle
-    battle["sniper_points"] = {k: reason for k in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit")}
-    battle["position_strategy"] = {k: reason for k in ("suggested_position", "entry_plan", "risk_control")}
+    battle["sniper_points"] = {}
+    battle["position_strategy"] = {}
     if isinstance(dashboard.get("phase_decision"), dict):
         dashboard["phase_decision"].update(action="watch", confidence="low", confidence_reason=reason)

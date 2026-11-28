@@ -165,7 +165,7 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
     @patch.dict(sys.modules, {"tushare": MagicMock()})
     def test_legacy_realtime_quote_keeps_sz_hint_as_stock_symbol(self) -> None:
         fetcher = self._make_fetcher()
-        fetcher._api.quotation.side_effect = Exception("quota")
+        fetcher._api.rt_k.side_effect = Exception("quota")
 
         tushare_module = sys.modules["tushare"]
         tushare_module.get_realtime_quotes.return_value = pd.DataFrame(
@@ -193,7 +193,7 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
     @patch.dict(sys.modules, {"tushare": MagicMock()})
     def test_legacy_realtime_quote_handles_missing_volume_without_crashing(self) -> None:
         fetcher = self._make_fetcher()
-        fetcher._api.quotation.side_effect = Exception("quota")
+        fetcher._api.rt_k.side_effect = Exception("quota")
 
         tushare_module = sys.modules["tushare"]
         tushare_module.get_realtime_quotes.return_value = pd.DataFrame(
@@ -454,7 +454,7 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
     def test_legacy_realtime_quote_returns_none_when_pre_close_missing(self) -> None:
         """OR-COR-47bae37a / OR-COR-d82ff870: do not fabricate 0% change when pre_close is missing."""
         fetcher = self._make_fetcher()
-        fetcher._api.quotation.side_effect = Exception("quota")
+        fetcher._api.rt_k.side_effect = Exception("quota")
 
         tushare_module = sys.modules["tushare"]
         tushare_module.get_realtime_quotes.return_value = pd.DataFrame(

@@ -50,6 +50,12 @@ Tushare 官方文档列明 [财务指标](https://tushare.pro/document/2?doc_id=
 
 关键行情未验证时，个股输出低置信度、50 分中性观察及观望建议，移除具体仓位和狙击点位。指数数据同样附带验证状态；市场评分未验证时保持 50 分中性并清除结构化具体仓位。缺少提供者时间信息时即便两个价格接近，也不会判为已验证。API/Web/Desktop 继续使用已有结果结构，增加验证元数据；不添加新页面、CLI 参数或迁移。
 
+行情适配保留新浪日期/时间、腾讯第 30 字段时间戳，以及 Tushare 旧版日期/时间。Tushare Pro 实时行情使用官方 [rt_k](https://tushare.pro/document/1?doc_id=372)，显式请求默认不返回的 `trade_time`；该接口需单独开通权限，失败时沿用旧版降级，不再调用不存在的 `quotation`。接口名错误与真实权限不足分开记录。实时成交量统一为股，不将旧版新浪成交量再次除以 100。
+
+交叉验证优先复用本次字段补齐时取得的完整备用行情，不借用其时间戳冒充主源时间。Tushare 旧版与新浪视为同一底层行情源；Efinance 与东方财富同理，不构成独立验证。备用请求共用 2 秒预算，单源最多 1 秒，失败继续尝试其他源。不同交易日的补充字段不合并。
+
+盘中仍校验时间戳与时效；盘后、周末、节假日和盘前，只有提供者时间达到最近有效交易日的交易所收盘时点（允许 60 秒发布误差），才可复用收盘快照。旧交易日或尚未收盘的快照不因“休市”而通过验证。两源必须同时满足同交易日、时效及价格一致性要求；未知日历或时间仍降级。日志记录交易日、底层来源及各备用源失败原因。
+
 ## 企业微信长报告
 
 `generate_wechat_dashboard` 和 `generate_single_stock_report` 保留完整业绩预期、新闻舆情、风险、催化、买入点、止损位、目标位及持仓建议，风险和催化列表也完整保留。传输按单只股票、章节、段落、换行或完整句子逐层分段，所有分页标记计入 UTF-8 字节预算。任一段失败会继续尝试其余段，最终返回失败状态。
@@ -57,6 +63,12 @@ Tushare 官方文档列明 [财务指标](https://tushare.pro/document/2?doc_id=
 单个不可分割句子超过预算时，企业微信无法同时满足完整句子和 4096 字节硬限制，自动上传完整 `stock-report.txt` UTF-8 附件；上传失败明确返回失败，不截断句子。Text 类型仍限制为 2000 字节预算。明确标记为“结构化数据附录 / Structured Data Appendix”的系统内容只从推送副本隐藏，内部原始报告和已解析结果继续保留。
 
 本地、Docker、API 和桌面端均复用 Config 默认值和现有通知发送器；只有 Actions 通过 cron 自动覆盖新闻策略。无需更换 AI 模型或企业微信配置。
+
+字符串报告与可选 Jinja 微信模板均保留完整字段及列表。未验证行情集中展示一次风险提示，隐藏买卖点与仓位块，显示具体缺失原因和行情交易日。报告附检索结果的原始标题、来源、发布日期和链接；未知发布日期保持未知。研报及业绩检索仍为 180 天背景窗口，单独标为“研报/业绩背景”，不冒充近期新闻。来源只取实际进入分析的检索证据，不取 AI 生成的链接；Agent 结束后的补查不计入该次来源。
+
+## 云端手动验收
+
+在 Actions → 每日股票分析 → Run workflow 选择优化分支。`stocks-only` 明确不执行大盘；只测大盘选 `market-only`，同时测个股和大盘选 `full`。非交易日测试需勾选 `force_run`。这些模式会调用真实业务接口并可能使用现有生产 Webhook，人工验收前应确认测试范围和推送目标；仓库级 Secrets / Variables 会被各分支共享。离线 CI 不需要业务 Secrets，也不启动日分析工作流。
 
 ## Offline verification / English configuration notes
 
@@ -66,10 +78,15 @@ Financial stages default to 20 seconds, fetches to 10 seconds, and one retry aft
 
 WeChat reports retain complete narratives, paginate by sentence within UTF-8 byte limits, and fall back to a complete text attachment for an indivisible oversized sentence. System appendices are hidden only in the public copy.
 
+Provider timestamps survive the Sina, Tencent and Tushare adapters. Pro quotes use the documented `rt_k` endpoint and explicitly request `trade_time`; its separate entitlement is not implied by a valid Token. Legacy Sina volumes remain in shares. Invalid endpoint names are not classified as permission failures. Independent feed checks reuse acquired quotes, distinguish wrappers sharing an upstream feed, reject cross-session supplements, and share a two-second network budget. Completed-session snapshots can be reused after hours only with exchange-close timestamp evidence; intraday staleness checks remain strict.
+
+Both legacy and Jinja WeChat reports keep complete fields. Unverified results show one main notice and no entry/position block. Retrieved source titles, original publication dates and links are retained; historical research/earnings background is labelled separately. Agent sources are captured from tools used during analysis, not from later persistence-only searches. Manual `stocks-only` excludes market review; use `market-only` or `full` to test it, with `force_run` on a closed day. Manual integration runs can use real API credentials and production Webhooks; offline CI does neither.
+
 Run the focused offline checks from the repository root:
 
 ```bash
 python -m pytest tests/test_analysis_schedule_policy.py tests/test_analysis_data_integrity.py tests/test_wechat_complete_reports.py
+python -m pytest tests/test_quote_provider_validation.py tests/test_report_source_provenance.py
 python -m pytest tests/test_fundamental_context.py tests/test_fundamental_timeout_guard.py tests/test_fundamental_adapter.py tests/test_fundamental_adapter_contracts.py tests/test_chip_distribution_manager.py tests/test_search_news_freshness.py tests/test_notification_sender.py
 python scripts/generate_notification_actions_env_table.py --check
 ```

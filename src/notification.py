@@ -62,7 +62,7 @@ from src.schemas.decision_action import (
 )
 from bot.models import BotMessage
 from src.utils.sanitize import sanitize_diagnostic_text
-from src.formatters import strip_hidden_markdown_metadata
+from src.formatters import strip_hidden_markdown_metadata, format_report_evidence
 from src.utils.data_processing import (
     signal_attribution_has_content,
     signal_attribution_weight_items,
@@ -1677,6 +1677,10 @@ class NotificationService(
                 if self._append_data_sources_line(report_lines, result, labels):
                     report_lines.append("")
 
+                evidence = format_report_evidence(result, report_language)
+                if evidence:
+                    report_lines.extend([evidence, ""])
+
                 report_lines.extend([
                     "---",
                     "",
@@ -1697,13 +1701,13 @@ class NotificationService(
         """
         生成企业微信决策仪表盘完整版（发送阶段按 UTF-8 字节预算分段）
 
-        只保留核心结论和狙击点位
+        保留完整报告字段与来源；由发送器分段。
 
         Args:
             results: 分析结果列表
 
         Returns:
-            精简版决策仪表盘
+            完整决策仪表盘
         """
         config = get_config()
         report_language = self._get_report_language(results)
@@ -1875,6 +1879,9 @@ class NotificationService(
                             lines.append(f"   {check}")
                         lines.append("")
 
+                evidence = format_report_evidence(result, report_language)
+                if evidence:
+                    lines.extend([evidence, ""])
                 lines.append("---")
                 lines.append("")
 
@@ -2180,6 +2187,10 @@ class NotificationService(
 
         # 财务摘要 / 股东回报 / 关联板块（数据缺失时自动隐藏对应小节）
         self._append_fundamental_blocks(lines, result)
+
+        evidence = format_report_evidence(result, report_language)
+        if evidence:
+            lines.extend([evidence, ""])
 
         lines.append("---")
         if self._should_show_llm_model():
