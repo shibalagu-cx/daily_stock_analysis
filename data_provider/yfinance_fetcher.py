@@ -369,17 +369,18 @@ class YfinanceFetcher(BaseFetcher):
         if hist.empty:
             return None
         today_row = hist.iloc[-1]
-        prev_row = hist.iloc[-2] if len(hist) > 1 else today_row
+        prev_row = hist.iloc[-2] if len(hist) > 1 else None
         price = float(today_row['Close'])
-        prev_close = float(prev_row['Close'])
-        change = price - prev_close
-        change_pct = (change / prev_close) * 100 if prev_close else 0
+        prev_close = float(prev_row['Close']) if prev_row is not None else None
+        change = price - prev_close if prev_close is not None else None
+        change_pct = (change / prev_close) * 100 if prev_close else None
         high = float(today_row['High'])
         low = float(today_row['Low'])
         # 振幅 = (最高 - 最低) / 昨收 * 100
-        amplitude = ((high - low) / prev_close * 100) if prev_close else 0
+        amplitude = ((high - low) / prev_close * 100) if prev_close else None
         return {
             'code': return_code,
+            'quote_date': pd.Timestamp(hist.index[-1]).date().isoformat(),
             'name': name,
             'current': price,
             'change': change,
@@ -389,7 +390,7 @@ class YfinanceFetcher(BaseFetcher):
             'low': low,
             'prev_close': prev_close,
             'volume': float(today_row['Volume']),
-            'amount': 0.0,  # Yahoo Finance 不提供准确成交额
+            'amount': None,  # Yahoo Finance 不提供准确成交额
             'amplitude': amplitude,
         }
 

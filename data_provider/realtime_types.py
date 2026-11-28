@@ -62,7 +62,7 @@ def safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
         # 使用 math.isnan 而不是 pd.isna，避免强制依赖 pandas
         import math
         try:
-            if math.isnan(float(val)):
+            if not math.isfinite(float(val)):
                 return default
         except (ValueError, TypeError):
             pass
@@ -132,6 +132,7 @@ class UnifiedRealtimeQuote:
     market: Optional[str] = None                 # 市场标签（cn/hk/us/jp/kr/tw）
     currency: Optional[str] = None               # 报价币种（JPY/KRW/TWD/USD/HKD/CNY 等）
     data_quality: Optional[str] = None           # ok/partial/unavailable
+    quality_verification: Optional[Dict[str, Any]] = None
     missing_fields: Optional[list[str]] = None   # provider 缺失的关键字段
     
     # === 核心价格数据（几乎所有源都有）===
@@ -173,7 +174,7 @@ class UnifiedRealtimeQuote:
         # 只添加非 None 的字段
         optional_fields = [
             'fetched_at', 'provider_timestamp', 'quote_date', 'is_stale', 'stale_seconds',
-            'fallback_from', 'market', 'currency', 'data_quality', 'missing_fields',
+            'fallback_from', 'market', 'currency', 'data_quality', 'missing_fields', 'quality_verification',
             'price', 'change_pct', 'change_amount', 'volume', 'amount',
             'volume_ratio', 'turnover_rate', 'amplitude',
             'open_price', 'high', 'low', 'pre_close',

@@ -1,10 +1,11 @@
 name: 每日股票分析
 
 on:
-  # 定时触发 - 每天北京时间 18:00 (UTC 10:00)
+  # 定时触发：北京时间 08:37 盘前 / 18:17 盘后；按 cron 身份区分模式
   schedule:
-    - cron: '37 0 * * 1-5'
-    - cron: '17 10 * * 1-5'     # 周一到周五，UTC 10:00 = 北京时间 18:00
+    - cron: '37 0 * * 1'
+    - cron: '37 0 * * 2-5'
+    - cron: '17 10 * * 1-5'     # 周一到周五，UTC 10:17 = 北京时间 18:17
   
   # 手动触发
   workflow_dispatch:
@@ -61,6 +62,13 @@ jobs:
         run: |
           mkdir -p data logs reports
       
+      - name: 解析新闻检索模式
+        id: news-policy
+        env:
+          NEWS_MAX_AGE_DAYS: ${{ vars.NEWS_MAX_AGE_DAYS || secrets.NEWS_MAX_AGE_DAYS || '3' }}
+          NEWS_STRATEGY_PROFILE: ${{ vars.NEWS_STRATEGY_PROFILE || secrets.NEWS_STRATEGY_PROFILE || 'short' }}
+        run: python scripts/resolve_news_policy.py
+
       - name: 执行股票分析
         env:
           # ==========================================
@@ -454,6 +462,15 @@ jobs:
           # 系统配置
           # ==========================================
           LOG_LEVEL: INFO
+          NEWS_MAX_AGE_DAYS: ${{ steps.news-policy.outputs.days }}
+          NEWS_STRATEGY_PROFILE: ${{ steps.news-policy.outputs.profile }}
+          ENABLE_FUNDAMENTAL_PIPELINE: ${{ vars.ENABLE_FUNDAMENTAL_PIPELINE || secrets.ENABLE_FUNDAMENTAL_PIPELINE || 'true' }}
+          FUNDAMENTAL_STAGE_TIMEOUT_SECONDS: ${{ vars.FUNDAMENTAL_STAGE_TIMEOUT_SECONDS || secrets.FUNDAMENTAL_STAGE_TIMEOUT_SECONDS || '20' }}
+          FUNDAMENTAL_FETCH_TIMEOUT_SECONDS: ${{ vars.FUNDAMENTAL_FETCH_TIMEOUT_SECONDS || secrets.FUNDAMENTAL_FETCH_TIMEOUT_SECONDS || '10' }}
+          FUNDAMENTAL_RETRY_MAX: ${{ vars.FUNDAMENTAL_RETRY_MAX || secrets.FUNDAMENTAL_RETRY_MAX || '1' }}
+          ENABLE_REALTIME_TECHNICAL_INDICATORS: ${{ vars.ENABLE_REALTIME_TECHNICAL_INDICATORS || secrets.ENABLE_REALTIME_TECHNICAL_INDICATORS || 'true' }}
+          WECHAT_MAX_BYTES: ${{ vars.WECHAT_MAX_BYTES || secrets.WECHAT_MAX_BYTES || '4000' }}
+          REPORT_SUMMARY_ONLY: ${{ vars.REPORT_SUMMARY_ONLY || secrets.REPORT_SUMMARY_ONLY || 'false' }}
           MAX_WORKERS: ${{ vars.MAX_WORKERS || secrets.MAX_WORKERS || '1' }}
           PER_STOCK_TIMEOUT_SECONDS: ${{ vars.PER_STOCK_TIMEOUT_SECONDS || secrets.PER_STOCK_TIMEOUT_SECONDS }}
           # 筹码分布：默认 false（云端接口不稳定）；需启用时在 Settings → Variables 添加 ENABLE_CHIP_DISTRIBUTION=true

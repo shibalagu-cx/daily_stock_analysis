@@ -444,7 +444,8 @@ def test_financial_abstract_wide_table_uses_latest_period_and_exact_metrics(monk
     monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(stock_financial_abstract=lambda symbol: table))
     result = AkshareFundamentalAdapter().get_fundamental_bundle("600519")
     assert result["growth"] == {"revenue_yoy": 0, "net_profit_yoy": -5, "roe": 12, "gross_margin": 30}
-    assert result["earnings"]["financial_report"] == {
+    report = result["earnings"]["financial_report"]
+    assert {k: report[k] for k in ("report_date", "revenue", "net_profit_parent", "operating_cash_flow", "roe")} == {
         "report_date": "2026-06-30", "revenue": 1000, "net_profit_parent": 120,
         "operating_cash_flow": 80, "roe": 12,
     }

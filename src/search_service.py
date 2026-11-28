@@ -25,7 +25,6 @@ from typing import List, Dict, Any, Optional, Tuple
 from itertools import cycle
 from urllib.parse import parse_qsl, unquote, urlparse
 import requests
-from newspaper import Article, Config
 from tenacity import (
     retry,
     stop_after_attempt,
@@ -208,6 +207,9 @@ def fetch_url_content(url: str, timeout: int = 5) -> str:
     获取 URL 网页正文内容 (使用 newspaper3k)
     """
     try:
+        # Search API results remain usable when optional article extraction is unavailable.
+        from newspaper import Article, Config
+
         # 配置 newspaper3k
         config = Config()
         config.browser_user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
@@ -257,7 +259,7 @@ class SearchResult:
         if self.relevance_reasons:
             relevance_parts.append(f"依据: {'；'.join(self.relevance_reasons[:3])}")
         relevance_str = f"\n关联度: {'; '.join(relevance_parts)}" if relevance_parts else ""
-        return f"【{self.source}】{self.title}{date_str}\n{self.snippet}{relevance_str}"
+        return f"【{self.source}】{self.title}{date_str}\n{self.snippet}{relevance_str}\n{self.url}"
 
 
 @dataclass 
@@ -3874,6 +3876,20 @@ class SearchService:
                     del editions[previous_date]
                     editions[current_date] = previous_index
 
+        # A URL with tracking parameters/fragment still identifies one article.
+        unique = []
+        seen_urls = set()
+        for item in selected:
+            parsed = urlparse(item.url or "")
+            query = tuple(sorted((k, v) for k, v in parse_qsl(parsed.query)
+                                 if not k.lower().startswith("utm_") and k.lower() not in {"spm", "from"}))
+            url_key = (parsed.netloc.lower(), parsed.path.rstrip("/"), query)
+            if parsed.netloc:
+                if url_key in seen_urls:
+                    continue
+                seen_urls.add(url_key)
+            unique.append(item)
+        selected = unique
         limited = selected[:max_results]
         if len(limited) == len(response.results):
             return response

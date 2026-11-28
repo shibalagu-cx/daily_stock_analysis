@@ -116,6 +116,8 @@
 
 更多渠道、签名校验、分组邮件、Markdown 转图片等配置见 [通知渠道详细配置](docs/full-guide.md#通知渠道详细配置)。
 
+盘前盘后新闻策略、基本面超时与企业微信完整报告的 Variables 配置见 [数据质量与通知配置](docs/analysis-quality.md)。
+
 **自选股配置（必填）**
 
 | Secret 名称 | 说明 | 必填 |

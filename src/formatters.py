@@ -272,7 +272,69 @@ def markdown_to_plain_text(markdown_text: str) -> str:
 def strip_hidden_markdown_metadata(markdown_text: str) -> str:
     """Strip hidden internal Markdown metadata lines while preserving normal refs."""
 
-    return HIDDEN_MARKDOWN_METADATA_RE.sub("", markdown_text)
+    text = HIDDEN_MARKDOWN_METADATA_RE.sub("", markdown_text)
+    # Strip only explicitly labelled system appendices from the public copy.
+    # The caller's raw report and parsed payload remain untouched.
+    return re.sub(
+        r"(?im)^[#\s【\[]*(?:结构化数据附录|structured data appendix)[^\n]*\n"
+        r"(?:[\s\S]*?^```[^\n]*\n[\s\S]*?^```[^\n]*(?:\n|$)|[\s\S]*$)",
+        "", text,
+    )
+
+
+def chunk_content_by_sentences(content: str, max_bytes: int) -> List[str]:
+    """Lossless UTF-8 pagination; never cut an indivisible sentence.
+
+    Oversized sentences raise so transports can use a file attachment instead.
+    """
+    if max_bytes < MIN_MAX_BYTES:
+        raise ValueError("Message budget is too small")
+    budget = max_bytes - PAGE_MARKER_SAFE_BYTES
+
+    def split(text: str, level: int = 0) -> List[str]:
+        if _bytes(text) <= budget:
+            return [text]
+        boundaries = [r"(?<=\n---\n)", r"(?=^#{1,6} )", r"(?<=\n\n)",
+                      r"(?<=\n)", r"(?<=[。！？!?])(?:[\s]*)|(?<=\.)\s+"]
+        if level == len(boundaries):
+            raise ValueError("A complete sentence exceeds the message budget")
+        # Capture delimiters to retain every byte of the original report.
+        parts = re.split(f"({boundaries[level]})", text, flags=re.MULTILINE)
+        units = []
+        for part in parts:
+            if part:
+                units.extend(split(part, level + 1))
+        return units
+
+    units = split(content)
+    # Keep a heading with the first sentence beneath it, including blank lines.
+    grouped = []
+    pending = ""
+    for unit in units:
+        if re.fullmatch(r"\s*#{1,6} [^\n]+\s*", unit) or (pending and not unit.strip()):
+            pending += unit
+            continue
+        if pending:
+            if _bytes(pending + unit) <= budget:
+                unit = pending + unit
+            else:
+                raise ValueError("Heading and complete sentence exceed the message budget")
+            pending = ""
+        grouped.append(unit)
+    if pending:
+        grouped.append(pending)
+    chunks = []
+    current = ""
+    for unit in grouped:
+        if current and _bytes(current + unit) > budget:
+            chunks.append(current)
+            current = ""
+        current += unit
+    if current:
+        chunks.append(current)
+    if len(chunks) == 1:
+        return chunks
+    return [chunk + _page_marker(i, len(chunks)) for i, chunk in enumerate(chunks)]
 
 
 def strip_markdown_reference_definitions(markdown_text: str) -> str:

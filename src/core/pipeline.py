@@ -106,6 +106,7 @@ from src.core.stock_execution_context import (
     is_current_stock_cancelled as _is_current_stock_cancelled,
     set_current_stock_cancellation,
 )
+from src.services.quote_validation import assess_quote, guard_unverified_result, number
 from src.enums import ReportType
 from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
 from src.core.trading_calendar import (
@@ -748,6 +749,13 @@ class StockAnalysisPipeline:
 
             if _is_current_stock_cancelled():
                 return None
+            try:
+                self.fetcher_manager.validate_quote_data(code, realtime_quote)
+            except Exception as exc:
+                logger.warning("Quote validation unavailable for %s: %s", code, type(exc).__name__)
+                if realtime_quote is not None:
+                    realtime_quote.quality_verification = {"status": "unverified", "issues": ["validation_failed"]}
+
             # Step 2: 获取筹码分布 - 使用统一入口，带熔断保护
             # 指数目标跳过筹码分布（INDEX_SKIP_MODULES 能力矩阵）
             chip_data = None
@@ -1192,6 +1200,7 @@ class StockAnalysisPipeline:
                 validate_sniper_price_sanity(result, sniper_context)
 
             if result:
+                guard_unverified_result(result, realtime_quote)
                 self._append_daily_data_source(result, context, analysis_target)
 
             # Step 8: 保存分析历史记录
@@ -1359,7 +1368,16 @@ class StockAnalysisPipeline:
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。
         # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足。
-        if realtime_quote and trend_result and trend_result.ma5 > 0:
+        realtime_session_valid = False
+        if realtime_quote is not None:
+            quote_market = get_market_for_stock(normalize_stock_code(enhanced.get('code', '')))
+            quote_now = get_market_now(quote_market)
+            realtime_session_valid = (
+                is_market_open(quote_market, quote_now.date())
+                and not assess_quote(realtime_quote, session_date=quote_now.date().isoformat(), now=quote_now)["issues"]
+            )
+        if (realtime_session_valid and trend_result and trend_result.ma5 > 0
+                and getattr(self.config, 'enable_realtime_technical_indicators', True)):
             price = getattr(realtime_quote, 'price', None)
             if price is not None and price > 0:
                 yesterday_close = None
@@ -1393,11 +1411,9 @@ class StockAnalysisPipeline:
                 source = getattr(realtime_quote, 'source', None)
                 source_name = getattr(source, 'value', source)
                 source_name = str(source_name) if source_name is not None else 'unknown'
-                open_p = getattr(realtime_quote, 'open_price', None) or getattr(
-                    realtime_quote, 'pre_close', None
-                ) or yesterday_close or orig_today.get('open') or price
-                high_p = getattr(realtime_quote, 'high', None) or price
-                low_p = getattr(realtime_quote, 'low', None) or price
+                open_p = number(getattr(realtime_quote, 'open_price', None))
+                high_p = number(getattr(realtime_quote, 'high', None))
+                low_p = number(getattr(realtime_quote, 'low', None))
                 vol = getattr(realtime_quote, 'volume', None)
                 amt = getattr(realtime_quote, 'amount', None)
                 pct = getattr(realtime_quote, 'change_pct', None)
@@ -1485,6 +1501,12 @@ class StockAnalysisPipeline:
         )
 
         # P0: append unified fundamental block; keep as additional context only
+        enhanced["quote_validation"] = getattr(realtime_quote, "quality_verification", None)
+        enhanced["data_integrity_policy"] = (
+            "Missing financial values (None/null/N/A/NaN) are unavailable, never zero. "
+            "Never invent financial data, sources, report periods or valuations. "
+            "When important quotes are unverified, do not provide high confidence scores or specific position sizing."
+        )
         enhanced["fundamental_context"] = (
             fundamental_context
             if isinstance(fundamental_context, dict)
@@ -1793,6 +1815,7 @@ class StockAnalysisPipeline:
                 "report_type": report_type.value,
                 "report_language": report_language,
                 "fundamental_context": fundamental_context,
+                "data_integrity_policy": "Never invent missing financial data; null/None/N/A means unavailable, not zero. No high-confidence scores or position sizing without verified quotes.",
             }
             if isinstance(portfolio_context, dict):
                 initial_context["portfolio_context"] = dict(portfolio_context)
@@ -2119,6 +2142,7 @@ class StockAnalysisPipeline:
                 validate_sniper_price_sanity(result, initial_context)
 
             if result:
+                guard_unverified_result(result, realtime_quote)
                 self._append_daily_data_source(
                     result,
                     analysis_context,
@@ -3162,11 +3186,11 @@ class StockAnalysisPipeline:
         使用当日实时行情补齐历史 OHLCV，用于盘中 MA 计算。
         Issue #234：技术指标使用实时价格，而不是沿用昨日收盘价。
         """
-        if df is None or df.empty or 'close' not in df.columns:
+        if df is None or df.empty or 'close' not in df.columns or 'date' not in df.columns:
             return df
         if realtime_quote is None:
             return df
-        price = getattr(realtime_quote, 'price', None)
+        price = number(getattr(realtime_quote, 'price', None))
         if price is None or not (isinstance(price, (int, float)) and price > 0):
             return df
 
@@ -3178,26 +3202,37 @@ class StockAnalysisPipeline:
             return df
         if market is None:
             market = get_market_for_stock(code)
-        market_today = get_market_now(market).date()
+        market_now = get_market_now(market)
+        market_today = market_now.date()
+        if not self._is_realtime_quote_for_session(
+            realtime_quote, session_date=market_today.isoformat(), market_tz=market_now.tzinfo,
+        ):
+            logger.info("Realtime indicators skipped for %s: provider session is missing or mismatched", code)
+            return df
+        if assess_quote(realtime_quote, session_date=market_today.isoformat(), now=market_now)["issues"]:
+            return df
         if market and not is_market_open(market, market_today):
             return df
 
-        last_val = df['date'].max()
-        last_date = (
-            last_val.date() if hasattr(last_val, 'date') else
-            (last_val if isinstance(last_val, date) else pd.Timestamp(last_val).date())
-        )
-        yesterday_close = float(df.iloc[-1]['close']) if len(df) > 0 else price
-        open_p = getattr(realtime_quote, 'open_price', None) or getattr(
-            realtime_quote, 'pre_close', None
-        ) or yesterday_close
-        high_p = getattr(realtime_quote, 'high', None) or price
-        low_p = getattr(realtime_quote, 'low', None) or price
-        vol = getattr(realtime_quote, 'volume', None) or 0
-        amt = getattr(realtime_quote, 'amount', None)
-        pct = getattr(realtime_quote, 'change_pct', None)
+        try:
+            daily_dates = pd.to_datetime(df['date'], errors='coerce')
+        except (TypeError, ValueError):
+            return df
+        if daily_dates.isna().any() or not daily_dates.is_monotonic_increasing or daily_dates.duplicated().any():
+            logger.warning("Realtime indicators skipped for %s: invalid daily-bar dates", code)
+            return df
+        last_date = daily_dates.iloc[-1].date()
+        if last_date > market_today:
+            logger.warning("Realtime indicators skipped for %s: invalid daily-bar ordering", code)
+            return df
+        open_p = number(getattr(realtime_quote, 'open_price', None))
+        high_p = number(getattr(realtime_quote, 'high', None))
+        low_p = number(getattr(realtime_quote, 'low', None))
+        vol = number(getattr(realtime_quote, 'volume', None))
+        amt = number(getattr(realtime_quote, 'amount', None))
+        pct = number(getattr(realtime_quote, 'change_pct', None))
 
-        if last_date >= market_today:
+        if last_date == market_today:
             # 使用实时收盘价更新最后一行；先复制，避免修改调用方传入的 df。
             df = df.copy()
             idx = df.index[-1]
@@ -3208,7 +3243,7 @@ class StockAnalysisPipeline:
                 df.loc[idx, 'high'] = high_p
             if low_p is not None:
                 df.loc[idx, 'low'] = low_p
-            if vol:
+            if vol is not None:
                 df.loc[idx, 'volume'] = vol
             if amt is not None:
                 df.loc[idx, 'amount'] = amt
@@ -3224,8 +3259,8 @@ class StockAnalysisPipeline:
                 'low': low_p,
                 'close': price,
                 'volume': vol,
-                'amount': amt if amt is not None else 0,
-                'pct_chg': pct if pct is not None else 0,
+                'amount': amt,
+                'pct_chg': pct,
             }
             new_df = pd.DataFrame([new_row])
             df = pd.concat([df, new_df], ignore_index=True)

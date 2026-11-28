@@ -38,6 +38,7 @@ from src.llm.generation_backend import GenerationError, GenerationResult
 from src.schemas.market_light import MARKET_LIGHT_REGIONS, MarketLightSnapshot
 from src.services.run_diagnostics import record_llm_run, record_llm_run_started
 from src.services.intelligence_service import IntelligenceService
+from src.services.quote_validation import number
 from data_provider.base import DataFetcherManager
 from data_provider.us_index_mapping import get_us_index_yf_symbol
 
@@ -188,10 +189,13 @@ class MarketIndex:
     amount: float = 0.0          # 成交额（元）
     amplitude: float = 0.0       # 振幅(%)
     
+    quality_verification: Optional[Dict[str, Any]] = None
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             'code': self.code,
             'name': self.name,
+            'quality_verification': self.quality_verification,
             'current': self.current,
             'change': self.change,
             'change_pct': self.change_pct,
@@ -444,7 +448,7 @@ class MarketAnalyzer:
 
     def _format_turnover_value(self, amount_raw: float) -> str:
         """Format raw turnover according to market-specific units."""
-        if amount_raw == 0.0:
+        if number(amount_raw) is None or amount_raw == 0.0:
             return "N/A"
         if self.region in ("us", "hk", "jp", "kr", "tw"):
             return f"{amount_raw / 1e9:.2f}"
@@ -453,7 +457,7 @@ class MarketAnalyzer:
         return f"{amount_raw:.0f}"
 
     def _get_index_change_arrow(self, change_pct: float) -> str:
-        if change_pct == 0:
+        if number(change_pct) is None or change_pct == 0:
             return "⚪"
         color_scheme = getattr(getattr(self, "config", None), "market_review_color_scheme", "green_up")
         if color_scheme == "red_up":
@@ -749,6 +753,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                         prev_close=item['prev_close'],
                         volume=item['volume'],
                         amount=item['amount'],
+                        quality_verification=item.get("quality_verification"),
                         amplitude=item['amplitude']
                     )
                     indices.append(index)
@@ -1237,6 +1242,15 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             }
 
         self._apply_structured_market_review_fields(payload, overview, light, llm_structured)
+        verified = bool(overview.indices) and all(
+            (idx.quality_verification or {}).get("status") == "verified" for idx in overview.indices
+        )
+        if not verified:
+            for key in ("summary", "next_day_plan"):
+                if isinstance(payload.get(key), dict):
+                    payload[key]["position_advice"] = None
+            if isinstance(payload.get("summary"), dict):
+                payload["summary"]["temperature"] = 50
 
         return payload
 
@@ -1986,7 +2000,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             amount_raw = idx.amount or 0.0
             amount_str = self._format_turnover_value(amount_raw)
             lines.append(
-                f"| {idx.name} | {idx.current:.2f} | {arrow} {idx.change_pct:+.2f}% | "
+                f"| {idx.name} | {self._format_optional_number(idx.current)} | {arrow} {self._format_signed_pct(idx.change_pct)} | "
                 f"{self._format_optional_number(idx.open)} | {self._format_optional_number(idx.high)} | "
                 f"{self._format_optional_number(idx.low)} | {self._format_optional_pct(idx.amplitude)} | {amount_str} |"
             )
@@ -2085,11 +2099,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 
     @staticmethod
     def _format_optional_number(value: float) -> str:
-        return "N/A" if value in (None, 0, 0.0) else f"{value:.2f}"
+        return "N/A" if number(value) is None else f"{value:.2f}"
 
     @staticmethod
     def _format_optional_pct(value: float) -> str:
-        return "N/A" if value in (None, 0, 0.0) else f"{value:.2f}%"
+        return "N/A" if number(value) is None else f"{value:.2f}%"
 
     @staticmethod
     def _format_signed_pct(value: Any) -> str:
@@ -2097,7 +2111,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             numeric_value = float(value)
         except (TypeError, ValueError):
             return "N/A"
-        return f"{numeric_value:+.2f}%"
+        return f"{numeric_value:+.2f}%" if number(numeric_value) is not None else "N/A"
 
     @classmethod
     def _format_ranking_summary(cls, rows: List[Dict], limit: int = 3) -> str:
@@ -2161,6 +2175,13 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             data_quality = "partial"
 
         score = int(round(breadth_score * 0.45 + index_score * 0.35 + limit_score * 0.20))
+        quotes_verified = bool(overview.indices) and all(
+            (idx.quality_verification or {}).get("status") == "verified" for idx in overview.indices
+        )
+        if not quotes_verified:
+            score = 50
+            data_quality = "partial" if index_available else "unavailable"
+
         if self._get_review_language() == "en":
             if score >= 70:
                 label = "risk-on"
@@ -2281,8 +2302,10 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         # OR-COR-f4725a90：括号内附内部代码，供模型在附录 indices[].code 中原样回传。
         indices_text = ""
         for idx in overview.indices:
-            direction = "↑" if idx.change_pct > 0 else "↓" if idx.change_pct < 0 else "-"
-            indices_text += f"- {idx.name} ({idx.code}): {idx.current:.2f} ({direction}{abs(idx.change_pct):.2f}%)\n"
+            change = number(idx.change_pct)
+            direction = "↑" if change is not None and change > 0 else "↓" if change is not None and change < 0 else "-"
+            change_text = f"{abs(change):.2f}%" if change is not None else "N/A"
+            indices_text += f"- {idx.name} ({idx.code}): {self._format_optional_number(idx.current)} ({direction}{change_text})\n"
         
         # 板块信息
         top_sectors_text = self._format_ranking_summary(overview.top_sectors)
@@ -2532,7 +2555,7 @@ Output the report content directly, no extra commentary.
             ),
             None,
         )
-        if mood_index:
+        if mood_index and number(mood_index.change_pct) is not None:
             if mood_index.change_pct > 1:
                 market_mood = self._get_market_mood_text("strong_up", template_language)
             elif mood_index.change_pct > 0:
@@ -2550,7 +2573,7 @@ Output the report content directly, no extra commentary.
         indices_text = ""
         for idx in overview.indices[:4]:
             marker = self._get_index_change_arrow(idx.change_pct)
-            indices_text += f"- **{idx.name}**: {idx.current:.2f} ({marker} {idx.change_pct:+.2f}%)\n"
+            indices_text += f"- **{idx.name}**: {self._format_optional_number(idx.current)} ({marker} {self._format_signed_pct(idx.change_pct)})\n"
         
         # 板块信息
         separator = ", " if template_language == "en" else "、"
@@ -2692,6 +2715,17 @@ Market conditions can change quickly. The data above is for reference only and d
             )
             report = self._with_tw_index_coverage(self._generate_template_review(overview, news), overview)
         snapshot = self.build_market_light_snapshot(overview) if self._supports_market_light() else None
+        quotes_verified = bool(overview.indices) and all(
+            (idx.quality_verification or {}).get("status") == "verified" for idx in overview.indices
+        )
+        if not quotes_verified:
+            notice = ("Important market quotes are unverified; neutral observation only, no position sizing."
+                      if self._get_review_language() == "en" else "重要市场行情尚未交叉验证；仅作中性观察，暂不提供具体仓位建议。")
+            report = "\n".join(
+                notice if re.search(r"(?:仓位|持仓|position|invested).*(?:%|％|成仓)|(?:评分|温度|score|temperature).*\d", line, re.I) else line
+                for line in report.splitlines()
+            )
+            report = notice + "\n\n" + report
         structured_payload = self.build_market_review_payload(
             overview,
             news,

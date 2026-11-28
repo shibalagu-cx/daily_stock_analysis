@@ -521,6 +521,18 @@ class TushareFetcher(BaseFetcher):
             )
         return newly_local
 
+    def get_financial_report_endpoint(self, stock_code: str, endpoint: str) -> pd.DataFrame:
+        """Reuse the authenticated client, rate limit and per-endpoint permission breaker."""
+        fields = {
+            "income": "ts_code,end_date,ann_date,revenue,n_income_attr_p",
+            "cashflow": "ts_code,end_date,ann_date,n_cashflow_act",
+            "fina_indicator": "ts_code,end_date,ann_date,profit_dedt,roe,debt_to_assets",
+        }
+        if endpoint not in fields:
+            raise ValueError("Unsupported financial endpoint")
+        return self._invoke_pro_api(endpoint, ts_code=self._convert_stock_code(stock_code),
+                                    fields=fields[endpoint])
+
     def _invoke_pro_api(self, method_name: str, **kwargs) -> pd.DataFrame:
         """Execute a Tushare Pro endpoint with pre-rate-limit permission circuit-breaking."""
         if self._api is None:

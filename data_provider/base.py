@@ -2473,6 +2473,44 @@ class DataFetcherManager:
         }
         return mapping.get(fetcher_name, fetcher_name.replace("Fetcher", "").lower())
 
+    def validate_quote_data(self, stock_code: str, quote):
+        """Cross-check one backup with a bounded call; retain uncertainty on failure."""
+        from src.core.trading_calendar import build_market_phase_context, get_market_for_stock, get_market_now
+        from src.services.quote_validation import assess_quote, compare_quotes
+
+        if quote is None:
+            return {"status": "unverified", "issues": ["missing_quote"]}
+        market = get_market_for_stock(stock_code)
+        now = get_market_now(market)
+        phase = build_market_phase_context(market=market, current_time=now)
+        session = phase.effective_daily_bar_date if phase.phase in {"premarket", "non_trading"} else phase.session_date
+        quality = assess_quote(quote, session_date=session.isoformat(), now=now)
+        if phase.is_trading_day is None:
+            quality["issues"].append("calendar_unverified")
+        for fetcher in self._get_fetchers_snapshot():
+            if not callable(getattr(fetcher, "get_realtime_quote", None)):
+                continue
+            # Compare a separate provider, never a second read of the primary cache.
+            primary_name = str(getattr(getattr(quote, "source", None), "value", getattr(quote, "source", ""))).lower()
+            if primary_name and primary_name.replace("_", "") in fetcher.name.lower():
+                continue
+            backup, err, _ = self._run_with_timeout(
+                lambda f=fetcher: f.get_realtime_quote(stock_code), 2.0, "quote_cross_check",
+                quarantine_key=(fetcher.name, "quote_cross_check"),
+            )
+            if (backup is not None
+                    and normalize_stock_code(str(getattr(backup, "code", ""))) == normalize_stock_code(stock_code)
+                    and getattr(backup, "source", None) != getattr(quote, "source", None)):
+                backup_quality = assess_quote(backup, session_date=session.isoformat(), now=now)
+                quality = compare_quotes(quote, backup, quality, backup_quality)
+                quality["backup_source"] = fetcher.name
+            elif err:
+                quality["backup_error"] = "unavailable_or_timeout"
+            break
+        quote.quality_verification = quality
+        logger.info("Quote validation stock=%s status=%s issues=%s", stock_code, quality["status"], quality["issues"])
+        return quality
+
     def _enrich_realtime_quote(
         self,
         quote,
@@ -3063,6 +3101,7 @@ class DataFetcherManager:
 
         circuit_breaker = get_chip_circuit_breaker()
 
+        chip_deadline = time.monotonic() + 5.0
         candidate_fetchers = []
         # 直接遍历管理器已经按 priority 排好序的数据源列表
         for fetcher in self._get_fetchers_snapshot():
@@ -3094,7 +3133,24 @@ class DataFetcherManager:
                     provider=fetcher_name,
                     operation="get_chip_distribution",
                 )
-                chip = self._call_fetcher_method(fetcher, 'get_chip_distribution', stock_code)
+                remaining = chip_deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.warning("Chip distribution budget exhausted for %s; continuing without chips", stock_code)
+                    return None
+                def fetch_chip(provider=fetcher):
+                    try:
+                        return self._call_fetcher_method(provider, 'get_chip_distribution', stock_code)
+                    except Exception as exc:
+                        return exc
+
+                chip, chip_error, _ = self._run_with_timeout(
+                    fetch_chip,
+                    min(3.0, remaining), "chip_distribution", quarantine_key=(fetcher_name, "chip_distribution"),
+                )
+                if chip_error:
+                    raise DataFetchError(chip_error)
+                if isinstance(chip, Exception):
+                    raise chip
                 latency_ms = int((time.time() - attempt_start) * 1000)
                 if _is_meaningful_chip_distribution(chip):
                     record_provider_run(
@@ -3422,6 +3478,45 @@ class DataFetcherManager:
         logger.info(f"[stock name] batch fetch completed, succeeded {len(result)}/{len(stock_codes)}")
         return result
 
+    def _validate_index_quotes(self, data, primary_name: str, region: str):
+        """Retain original index rows and attach bounded backup verification."""
+        from types import SimpleNamespace
+        from src.core.trading_calendar import build_market_phase_context, get_market_now
+        from src.services.quote_validation import assess_quote, compare_quotes
+
+        backup_rows = {}
+        for fetcher in self._get_fetchers_snapshot():
+            if fetcher.name == primary_name or not callable(getattr(fetcher, "get_main_indices", None)):
+                continue
+            backup, _, _ = self._run_with_timeout(
+                lambda f=fetcher: f.get_main_indices(region=region), 2.0, "index_cross_check",
+                quarantine_key=(fetcher.name, "index_cross_check"),
+            )
+            if isinstance(backup, list):
+                backup_rows = {row.get("code"): row for row in backup}
+            break
+        market = region if region in {"cn", "us", "hk", "jp", "kr", "tw"} else None
+        now = get_market_now(market)
+        phase = build_market_phase_context(market=market, current_time=now)
+        session = phase.effective_daily_bar_date if phase.phase in {"premarket", "non_trading"} else phase.session_date
+
+        def as_quote(row):
+            return SimpleNamespace(**{**row, "price": row.get("current"), "pre_close": row.get("prev_close")})
+
+        result = []
+        for row in data:
+            quote = as_quote(row)
+            quality = assess_quote(quote, session_date=session.isoformat(), now=now)
+            if phase.is_trading_day is None:
+                quality["issues"].append("calendar_unverified")
+            backup_row = backup_rows.get(row.get("code"))
+            if backup_row:
+                backup_quote = as_quote(backup_row)
+                quality = compare_quotes(quote, backup_quote, quality,
+                                         assess_quote(backup_quote, session_date=session.isoformat(), now=now))
+            result.append({**row, "quality_verification": quality})
+        return result
+
     def get_main_indices(self, region: str = "cn") -> List[Dict[str, Any]]:
         """获取主要指数实时行情（自动切换数据源）"""
         if region == "cn":
@@ -3431,7 +3526,7 @@ class DataFetcherManager:
                     data = tickflow_fetcher.get_main_indices(region=region)
                     if data:
                         logger.info("[TickFlowFetcher] fetched index quotes")
-                        return data
+                        return self._validate_index_quotes(data, tickflow_fetcher.name, region)
                 except Exception as e:
                     logger.warning(f"[TickFlowFetcher] failed to fetch index quotes: {e}")
 
@@ -3442,7 +3537,7 @@ class DataFetcherManager:
                 data = fetcher.get_main_indices(region=region)
                 if data:
                     logger.info(f"[{fetcher.name}] fetched index quotes")
-                    return data
+                    return self._validate_index_quotes(data, fetcher.name, region)
             except Exception as e:
                 logger.warning(f"[{fetcher.name}] failed to fetch index quotes: {e}")
                 continue
@@ -3620,7 +3715,7 @@ class DataFetcherManager:
             (result, error, total_duration_ms)
         """
         config = self._get_fundamental_config()
-        attempts = max(1, int(config.fundamental_retry_max))
+        attempts = 1 + max(0, int(config.fundamental_retry_max))
         remaining_seconds = max(0.0, float(timeout_seconds))
         total_cost_ms = 0
         last_error: Optional[str] = None
@@ -3640,6 +3735,121 @@ class DataFetcherManager:
                 break
 
         return None, last_error, total_cost_ms
+
+    def _fetch_cn_fundamental_bundle(self, stock_code: str, budget_seconds: float):
+        """Preserve partial financial results under one monotonic stage deadline."""
+        from .fundamental_adapter import _safe_float
+
+        start = time.monotonic()
+        config = self._get_fundamental_config()
+        deadline = start + max(0, budget_seconds)
+
+        def run(task, name, provider):
+            remaining = max(0, deadline - time.monotonic())
+            outcome = self._run_with_retry(
+                task, min(config.fundamental_fetch_timeout_seconds, remaining), name,
+                quarantine_key=(provider, name),
+            )
+            if outcome[1]:
+                logger.warning("Fundamental provider=%s task=%s unavailable; preserving partial data and trying fallback", provider, name)
+            return outcome
+
+        bundle, error, _ = run(
+            lambda: self._fundamental_adapter.get_fundamental_bundle(stock_code, financial_only=True),
+            "financial_core", "akshare",
+        )
+        if not isinstance(bundle, dict):
+            bundle = {"status": "not_supported", "earnings": {}, "growth": {}, "institution": {},
+                      "source_chain": [], "errors": []}
+        if error:
+            bundle.setdefault("errors", []).append("akshare:financial_core_unavailable")
+        earnings = bundle.setdefault("earnings", {})
+        report = dict(earnings.get("financial_report") or {})
+        if report and not report.get("report_date"):
+            bundle["unperiodized_financial_report"] = report
+            earnings.pop("financial_report", None)
+            report = {}
+            bundle.setdefault("errors", []).append("akshare:report_period_missing")
+        required = {"revenue", "net_profit_parent", "net_profit_deducted", "operating_cash_flow", "roe", "debt_to_assets"}
+        # Only use an existing configured fetcher. Never infer permissions from token presence.
+        tushare = next((f for f in self._get_fetchers_snapshot() if f.name == "TushareFetcher"), None)
+        permissions = {}
+        field_map = {
+            "income": {"revenue": "revenue", "n_income_attr_p": "net_profit_parent"},
+            "cashflow": {"n_cashflow_act": "operating_cash_flow"},
+            "fina_indicator": {"profit_dedt": "net_profit_deducted", "roe": "roe", "debt_to_assets": "debt_to_assets"},
+        }
+        for endpoint, fields in field_map.items():
+            if all(report.get(k) is not None for k in fields.values()):
+                continue
+            if tushare is None:
+                permissions[endpoint] = "not_configured"
+                continue
+            if time.monotonic() >= deadline:
+                permissions[endpoint] = "not_checked_budget_exhausted"
+                continue
+            data, err, elapsed = run(
+                lambda ep=endpoint: tushare.get_financial_report_endpoint(stock_code, ep),
+                endpoint, "tushare",
+            )
+            status = "failed" if err else "accessible"
+            if err and any(word in err.lower() for word in ("permission", "权限", "积分")):
+                status = "permission_denied"
+            permissions[endpoint] = status
+            bundle.setdefault("source_chain", []).append(
+                {"provider": f"tushare.{endpoint}", "result": status, "duration_ms": elapsed})
+            logger.info("Financial fallback stock=%s endpoint=%s permission=%s", stock_code, endpoint, status)
+            if err or not isinstance(data, pd.DataFrame) or data.empty or "end_date" not in data:
+                bundle.setdefault("errors", []).append(f"tushare.{endpoint}:{status if err else 'empty_data'}")
+                continue
+            work = data.copy()
+            work["_period"] = pd.to_datetime(work["end_date"].astype(str), errors="coerce")
+            work = work[work["_period"].notna() & (work["_period"] <= pd.Timestamp.now())]
+            if "ann_date" in work:
+                announced = pd.to_datetime(work["ann_date"].astype(str), errors="coerce")
+                work = work[announced.notna() & (announced <= pd.Timestamp.now())]
+            if work.empty:
+                continue
+            if report.get("report_date"):
+                work = work[work["_period"].dt.strftime("%Y-%m-%d") == report["report_date"]]
+            if work.empty:
+                bundle.setdefault("errors", []).append(f"tushare.{endpoint}:report_period_mismatch")
+                continue
+            row = work.sort_values(["_period", "ann_date"] if "ann_date" in work else ["_period"]).iloc[-1]
+            report.setdefault("report_date", row["_period"].date().isoformat())
+            if report.get("report_date") is None:
+                report["report_date"] = row["_period"].date().isoformat()
+            sources = report.setdefault("field_sources", {})
+            for raw, normalized in fields.items():
+                if report.get(normalized) is None:
+                    report[normalized] = _safe_float(row.get(raw))
+                    if report[normalized] is not None:
+                        sources[normalized] = f"tushare.{endpoint}"
+        report["missing_reasons"] = {k: "provider_missing_or_unavailable" for k in required if report.get(k) is None}
+        for key in required:
+            report.setdefault(key, None)
+        if report.get("report_date") or any(report[k] is not None for k in required):
+            earnings["financial_report"] = report
+        bundle["tushare_permissions"] = permissions
+        # Optional disclosures cannot discard the financial core on timeout.
+        if time.monotonic() < deadline:
+            extra, extra_error, _ = run(
+                lambda: self._fundamental_adapter.get_fundamental_bundle(stock_code, supplemental_only=True),
+                "financial_disclosures", "akshare",
+            )
+            if isinstance(extra, dict):
+                disclosures = dict(extra.get("earnings", {}))
+                disclosures.pop("financial_report", None)
+                earnings.update(disclosures)
+                bundle["institution"] = extra.get("institution", {})
+                bundle.setdefault("source_chain", []).extend(extra.get("source_chain", []))
+                bundle.setdefault("errors", []).extend(extra.get("errors", []))
+            elif extra_error:
+                bundle.setdefault("errors", []).append("akshare:optional_disclosures_unavailable")
+        bundle["status"] = "partial" if earnings or bundle.get("growth") else "not_supported"
+        logger.info("Financial core stock=%s period=%s missing=%s permissions=%s", stock_code,
+                    report.get("report_date"), report["missing_reasons"], permissions)
+        return bundle, None, int((time.monotonic() - start) * 1000)
 
     def _get_fundamental_config(self):
         from src.config import get_config
@@ -3787,7 +3997,7 @@ class DataFetcherManager:
             return DataFetcherManager._has_meaningful_payload(payload)
         report = payload.get("financial_report")
         if isinstance(report, dict):
-            for key in ("revenue", "net_profit_parent", "basic_eps", "gross_profit"):
+            for key in ("revenue", "net_profit_parent", "net_profit_deducted", "operating_cash_flow", "roe", "debt_to_assets", "basic_eps", "gross_profit"):
                 if DataFetcherManager._has_meaningful_payload(report.get(key)):
                     return True
         dividend = payload.get("dividend")
@@ -4528,31 +4738,17 @@ class DataFetcherManager:
             [valuation_err] if valuation_err else [],
         )
 
-        # growth / earnings / institution (one AkShare call)
-        if remaining_seconds <= 0:
-            bundle_status = "failed"
-            bundle_payload: Dict[str, Any] = {}
-            bundle_errors = ["fundamental stage timeout"]
-            bundle_ms = 0
-        else:
-            bundle_timeout = min(fetch_timeout, remaining_seconds)
-            bundle_payload, bundle_err_msg, bundle_ms = self._run_with_retry(
-                lambda: self._fundamental_adapter.get_fundamental_bundle(stock_code),
-                bundle_timeout,
-                "fundamental_bundle",
-                quarantine_key=("akshare", "fundamental_bundle"),
-            )
-            _consume_budget(bundle_ms)
-            if not isinstance(bundle_payload, dict):
-                bundle_status = "failed"
-                bundle_payload = {}
-                bundle_errors = ["fundamental_bundle failed"]
-                if bundle_err_msg:
-                    bundle_errors.append(bundle_err_msg)
-            else:
-                bundle_status = str(bundle_payload.get("status", "not_supported"))
-                bundle_errors = [bundle_err_msg] if bundle_err_msg else []
+        # Financial core is committed before optional slow endpoints run.
+        bundle_payload, bundle_err_msg, bundle_ms = self._fetch_cn_fundamental_bundle(
+            stock_code, remaining_seconds,
+        )
+        _consume_budget(bundle_ms)
+        bundle_status = bundle_payload.get("status", "not_supported")
+        bundle_errors = []
+        if bundle_err_msg:
+            bundle_errors.append(bundle_err_msg)
 
+        result_ctx["tushare_permissions"] = bundle_payload.get("tushare_permissions", {})
         bundle_chain = self._normalize_source_chain(
             bundle_payload.get("source_chain", []),
             "fundamental_bundle",

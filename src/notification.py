@@ -1695,7 +1695,7 @@ class NotificationService(
 
     def generate_wechat_dashboard(self, results: List[AnalysisResult]) -> str:
         """
-        生成企业微信决策仪表盘精简版（控制在4000字符内）
+        生成企业微信决策仪表盘完整版（发送阶段按 UTF-8 字节预算分段）
 
         只保留核心结论和狙击点位
 
@@ -1769,7 +1769,7 @@ class NotificationService(
                 # 核心决策（一句话）
                 one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary
                 if one_sentence:
-                    lines.append(f"📌 **{one_sentence[:80]}**")
+                    lines.append(f"📌 **{one_sentence}**")
                     lines.append("")
                 # 重要信息区（舆情+基本面）
                 info_lines = []
@@ -1781,10 +1781,10 @@ class NotificationService(
 
                 # 业绩预期
                 if intel.get('earnings_outlook'):
-                    outlook = str(intel['earnings_outlook'])[:60]
+                    outlook = str(intel['earnings_outlook'])
                     info_lines.append(f"📊 {labels['earnings_outlook_label']}: {outlook}")
                 if intel.get('sentiment_summary'):
-                    sentiment = str(intel['sentiment_summary'])[:50]
+                    sentiment = str(intel['sentiment_summary'])
                     info_lines.append(f"💭 {labels['sentiment_summary_label']}: {sentiment}")
                 if info_lines:
                     lines.extend(info_lines)
@@ -1794,9 +1794,9 @@ class NotificationService(
                 risks = intel.get('risk_alerts', []) if intel else []
                 if risks:
                     lines.append(f"🚨 **{labels['risk_alerts_label']}**:")
-                    for risk in risks[:2]:  # 最多显示2条
+                    for risk in risks:
                         risk_str = str(risk)
-                        risk_text = risk_str[:50] + "..." if len(risk_str) > 50 else risk_str
+                        risk_text = risk_str
                         lines.append(f"   • {risk_text}")
                     lines.append("")
 
@@ -1804,9 +1804,9 @@ class NotificationService(
                 catalysts = intel.get('positive_catalysts', []) if intel else []
                 if catalysts:
                     lines.append(f"✨ **{labels['positive_catalysts_label']}**:")
-                    for cat in catalysts[:2]:  # 最多显示2条
+                    for cat in catalysts:
                         cat_str = str(cat)
-                        cat_text = cat_str[:50] + "..." if len(cat_str) > 50 else cat_str
+                        cat_text = cat_str
                         lines.append(f"   • {cat_text}")
                     lines.append("")
 
@@ -1818,11 +1818,11 @@ class NotificationService(
                     take_profit = str(sniper.get('take_profit', ''))
                     points = []
                     if ideal_buy:
-                        points.append(f"🎯{labels['ideal_buy_label']}:{ideal_buy[:15]}")
+                        points.append(f"🎯{labels['ideal_buy_label']}:{ideal_buy}")
                     if stop_loss:
-                        points.append(f"🛑{labels['stop_loss_label']}:{stop_loss[:15]}")
+                        points.append(f"🛑{labels['stop_loss_label']}:{stop_loss}")
                     if take_profit:
-                        points.append(f"🎊{labels['take_profit_label']}:{take_profit[:15]}")
+                        points.append(f"🎊{labels['take_profit_label']}:{take_profit}")
                     if points:
                         lines.append(" | ".join(points))
                         lines.append("")
@@ -1833,9 +1833,9 @@ class NotificationService(
                     no_pos = str(pos_advice.get('no_position', ''))
                     has_pos = str(pos_advice.get('has_position', ''))
                     if no_pos:
-                        lines.append(f"🆕 {labels['no_position_label']}: {no_pos[:50]}")
+                        lines.append(f"🆕 {labels['no_position_label']}: {no_pos}")
                     if has_pos:
-                        lines.append(f"💼 {labels['has_position_label']}: {has_pos[:50]}")
+                        lines.append(f"💼 {labels['has_position_label']}: {has_pos}")
                     lines.append("")
 
                 # 多策略综合
@@ -1861,7 +1861,7 @@ class NotificationService(
                         )
                     summary = localize_strategy_synthesis_summary(strategy_synthesis, report_language)
                     if summary:
-                        lines.append(summary[:80])
+                        lines.append(summary)
                     lines.append("")
 
                 # 检查清单简化版
@@ -1871,8 +1871,8 @@ class NotificationService(
                     failed_checks = [str(c) for c in checklist if str(c).startswith('❌') or str(c).startswith('⚠️')]
                     if failed_checks:
                         lines.append(f"**{labels['failed_checks_heading']}**:")
-                        for check in failed_checks[:3]:
-                            lines.append(f"   {check[:40]}")
+                        for check in failed_checks:
+                            lines.append(f"   {check}")
                         lines.append("")
 
                 lines.append("---")
@@ -1890,7 +1890,7 @@ class NotificationService(
 
     def generate_wechat_summary(self, results: List[AnalysisResult]) -> str:
         """
-        生成企业微信精简版日报（控制在4000字符内）
+        生成企业微信摘要日报（保留完整句子，发送阶段按字节分段）
 
         Args:
             results: 分析结果列表
@@ -1932,19 +1932,19 @@ class NotificationService(
             if news_disclosure:
                 lines.append(news_disclosure)
 
-            # 操作理由（截断）
+            # 操作理由（完整保留，发送阶段分段）
             if hasattr(result, 'buy_reason') and result.buy_reason:
-                reason = result.buy_reason[:80] + "..." if len(result.buy_reason) > 80 else result.buy_reason
+                reason = result.buy_reason
                 lines.append(f"💡 {reason}")
 
             # 核心看点
             if hasattr(result, 'key_points') and result.key_points:
-                points = result.key_points[:60] + "..." if len(result.key_points) > 60 else result.key_points
+                points = result.key_points
                 lines.append(f"🎯 {points}")
 
-            # 风险提示（截断）
+            # 风险提示（完整保留，发送阶段分段）
             if hasattr(result, 'risk_warning') and result.risk_warning:
-                risk = result.risk_warning[:50] + "..." if len(result.risk_warning) > 50 else result.risk_warning
+                risk = result.risk_warning
                 lines.append(f"⚠️ {risk}")
 
             lines.append("")
@@ -2089,14 +2089,14 @@ class NotificationService(
                     lines.append(f"### 📰 {labels['info_heading']}")
                     lines.append("")
                     info_added = True
-                lines.append(f"📊 **{labels['earnings_outlook_label']}**: {str(intel['earnings_outlook'])[:100]}")
+                lines.append(f"📊 **{labels['earnings_outlook_label']}**: {str(intel['earnings_outlook'])}")
 
             if intel.get('sentiment_summary'):
                 if not info_added:
                     lines.append(f"### 📰 {labels['info_heading']}")
                     lines.append("")
                     info_added = True
-                lines.append(f"💭 **{labels['sentiment_summary_label']}**: {str(intel['sentiment_summary'])[:80]}")
+                lines.append(f"💭 **{labels['sentiment_summary_label']}**: {str(intel['sentiment_summary'])}")
 
             # 风险警报
             risks = intel.get('risk_alerts', [])
@@ -2107,16 +2107,16 @@ class NotificationService(
                     info_added = True
                 lines.append("")
                 lines.append(f"🚨 **{labels['risk_alerts_label']}**:")
-                for risk in risks[:3]:
-                    lines.append(f"- {str(risk)[:60]}")
+                for risk in risks:
+                    lines.append(f"- {str(risk)}")
 
             # 利好催化
             catalysts = intel.get('positive_catalysts', [])
             if catalysts:
                 lines.append("")
                 lines.append(f"✨ **{labels['positive_catalysts_label']}**:")
-                for cat in catalysts[:3]:
-                    lines.append(f"- {str(cat)[:60]}")
+                for cat in catalysts:
+                    lines.append(f"- {str(cat)}")
 
         if info_added:
             lines.append("")
@@ -2419,6 +2419,20 @@ class NotificationService(
             ),
             "",
         ])
+
+        english = self._get_report_language() == "en"
+        deducted_label = "Net profit excluding non-recurring items" if english else "扣非净利润"
+        debt_label = "Debt to assets" if english else "资产负债率"
+        source_label = "Source" if english else "数据来源"
+        missing_label = "Missing fields" if english else "缺失字段（接口未返回或获取失败）"
+        lines.extend([
+            f"- {deducted_label}: {self._format_amount_cn(report.get('net_profit_deducted'), currency)}",
+            f"- {debt_label}: {self._format_percent(report.get('debt_to_assets'))}",
+            f"- {source_label}: {report.get('source') or report.get('field_sources') or 'N/A'}",
+        ])
+        if report.get("missing_reasons"):
+            lines.append(f"- {missing_label}: {', '.join(report['missing_reasons'])}")
+        lines.append("")
 
     def _append_shareholder_return(
         self,

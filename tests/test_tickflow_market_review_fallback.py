@@ -31,6 +31,8 @@ class _DummyFetcher:
 
 
 class _DummyTickFlowFetcher:
+    name = "TickFlowFetcher"
+
     def __init__(self, indices=None, stats=None, error=None):
         self.indices = indices
         self.stats = stats
@@ -53,7 +55,7 @@ class _DummyTickFlowFetcher:
 
 class TestTickFlowMarketReviewFallback(unittest.TestCase):
     def test_manager_prefers_tickflow_indices_when_available(self):
-        manager = DataFetcherManager.__new__(DataFetcherManager)
+        manager = DataFetcherManager(fetchers=[])
         fallback = _DummyFetcher("AkshareFetcher", indices=[{"code": "fallback"}])
         manager._fetchers = [fallback]
         manager._get_tickflow_fetcher = lambda: _DummyTickFlowFetcher(
@@ -62,11 +64,12 @@ class TestTickFlowMarketReviewFallback(unittest.TestCase):
 
         data = DataFetcherManager.get_main_indices(manager, region="cn")
 
-        self.assertEqual(data, [{"code": "000001"}])
-        self.assertEqual(fallback.index_calls, 0)
+        self.assertEqual([row["code"] for row in data], ["000001"])
+        self.assertEqual(data[0]["quality_verification"]["status"], "unverified")
+        self.assertEqual(fallback.index_calls, 1)  # Bounded backup verification, primary result retained.
 
     def test_manager_falls_back_when_tickflow_indices_fail(self):
-        manager = DataFetcherManager.__new__(DataFetcherManager)
+        manager = DataFetcherManager(fetchers=[])
         fallback = _DummyFetcher("AkshareFetcher", indices=[{"code": "fallback"}])
         manager._fetchers = [fallback]
         manager._get_tickflow_fetcher = lambda: _DummyTickFlowFetcher(
@@ -75,11 +78,12 @@ class TestTickFlowMarketReviewFallback(unittest.TestCase):
 
         data = DataFetcherManager.get_main_indices(manager, region="cn")
 
-        self.assertEqual(data, [{"code": "fallback"}])
+        self.assertEqual([row["code"] for row in data], ["fallback"])
+        self.assertEqual(data[0]["quality_verification"]["status"], "unverified")
         self.assertEqual(fallback.index_calls, 1)
 
     def test_manager_falls_back_when_tickflow_indices_missing(self):
-        manager = DataFetcherManager.__new__(DataFetcherManager)
+        manager = DataFetcherManager(fetchers=[])
         fallback = _DummyFetcher("AkshareFetcher", indices=[{"code": "fallback"}])
         manager._fetchers = [fallback]
         manager._get_tickflow_fetcher = lambda: _DummyTickFlowFetcher(
@@ -88,11 +92,12 @@ class TestTickFlowMarketReviewFallback(unittest.TestCase):
 
         data = DataFetcherManager.get_main_indices(manager, region="cn")
 
-        self.assertEqual(data, [{"code": "fallback"}])
+        self.assertEqual([row["code"] for row in data], ["fallback"])
+        self.assertEqual(data[0]["quality_verification"]["status"], "unverified")
         self.assertEqual(fallback.index_calls, 1)
 
     def test_manager_skips_tickflow_for_non_cn_indices(self):
-        manager = DataFetcherManager.__new__(DataFetcherManager)
+        manager = DataFetcherManager(fetchers=[])
         fallback = _DummyFetcher("YfinanceFetcher", indices=[{"code": "^GSPC"}])
         manager._fetchers = [fallback]
         manager._get_tickflow_fetcher = lambda: self.fail(
@@ -101,11 +106,12 @@ class TestTickFlowMarketReviewFallback(unittest.TestCase):
 
         data = DataFetcherManager.get_main_indices(manager, region="us")
 
-        self.assertEqual(data, [{"code": "^GSPC"}])
+        self.assertEqual([row["code"] for row in data], ["^GSPC"])
+        self.assertEqual(data[0]["quality_verification"]["status"], "unverified")
         self.assertEqual(fallback.index_calls, 1)
 
     def test_manager_falls_back_when_tickflow_market_stats_fails(self):
-        manager = DataFetcherManager.__new__(DataFetcherManager)
+        manager = DataFetcherManager(fetchers=[])
         fallback = _DummyFetcher(
             "AkshareFetcher",
             stats={"up_count": 1, "down_count": 2, "flat_count": 3},
@@ -124,7 +130,7 @@ class TestTickFlowMarketReviewFallback(unittest.TestCase):
     def test_manager_skips_tickflow_without_api_key(self, mock_get_config):
         mock_get_config.return_value = SimpleNamespace(tickflow_api_key=None)
 
-        manager = DataFetcherManager.__new__(DataFetcherManager)
+        manager = DataFetcherManager(fetchers=[])
         fallback = _DummyFetcher(
             "AkshareFetcher",
             stats={"up_count": 2, "down_count": 1, "flat_count": 0},
@@ -137,7 +143,7 @@ class TestTickFlowMarketReviewFallback(unittest.TestCase):
         self.assertEqual(fallback.stats_calls, 1)
 
     def test_manager_close_releases_tickflow_fetcher(self):
-        manager = DataFetcherManager.__new__(DataFetcherManager)
+        manager = DataFetcherManager(fetchers=[])
         tickflow_fetcher = _DummyTickFlowFetcher(indices=[{"code": "000001"}])
         manager._tickflow_fetcher = tickflow_fetcher
         manager._tickflow_api_key = "tf-secret"

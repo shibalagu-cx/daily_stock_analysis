@@ -2021,28 +2021,28 @@ class AkshareFetcher(BaseFetcher):
 
                     if not row.empty:
                         row = row.iloc[0]
-                        current = safe_float(row.get('最新价', 0))
-                        prev_close = safe_float(row.get('昨收', 0))
-                        high = safe_float(row.get('最高', 0))
-                        low = safe_float(row.get('最低', 0))
+                        current = safe_float(row.get('最新价'))
+                        prev_close = safe_float(row.get('昨收'))
+                        high = safe_float(row.get('最高'))
+                        low = safe_float(row.get('最低'))
 
                         # 计算振幅
-                        amplitude = 0.0
-                        if prev_close > 0:
+                        amplitude = None
+                        if prev_close is not None and prev_close > 0 and high is not None and low is not None:
                             amplitude = (high - low) / prev_close * 100
 
                         results.append({
                             'code': code,
                             'name': name,
                             'current': current,
-                            'change': safe_float(row.get('涨跌额', 0)),
-                            'change_pct': safe_float(row.get('涨跌幅', 0)),
-                            'open': safe_float(row.get('今开', 0)),
+                            'change': safe_float(row.get('涨跌额')),
+                            'change_pct': safe_float(row.get('涨跌幅')),
+                            'open': safe_float(row.get('今开')),
                             'high': high,
                             'low': low,
                             'prev_close': prev_close,
-                            'volume': safe_float(row.get('成交量', 0)),
-                            'amount': safe_float(row.get('成交额', 0)),
+                            'volume': safe_float(row.get('成交量')),
+                            'amount': safe_float(row.get('成交额')),
                             'amplitude': amplitude,
                         })
             return results
