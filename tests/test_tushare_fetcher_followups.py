@@ -270,7 +270,10 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
         self.assertEqual(len(indices), 1)
         self.assertEqual(indices[0]["code"], "000001")
         self.assertEqual(indices[0]["current"], 3336.5)
-        self.assertEqual(indices[0]["amount"], 0.0)
+        self.assertIsNone(indices[0]["amount"])
+        self.assertEqual(indices[0]["quote_date"], "2026-09-30")
+        self.assertEqual(indices[0]["snapshot_kind"], "daily_close")
+        self.assertAlmostEqual(indices[0]["amplitude"], (3350 - 3190) / 3100 * 100)
 
     def test_get_market_stats_handles_empty_daily_missing_basic_and_nan_names(self) -> None:
         fetcher = self._make_fetcher()

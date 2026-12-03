@@ -2039,6 +2039,8 @@ class AkshareFetcher(BaseFetcher):
                         results.append({
                             'code': code,
                             'name': name,
+                            'source': 'sina',
+                            **provider_session_metadata(date_value=row.get('日期'), time_value=row.get('时间'), timestamp_value=row.get('更新时间')),
                             'current': current,
                             'change': safe_float(row.get('涨跌额')),
                             'change_pct': safe_float(row.get('涨跌幅')),

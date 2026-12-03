@@ -80,13 +80,27 @@ Tushare 官方文档列明 [财务指标](https://tushare.pro/document/2?doc_id=
 
 批量任务返回值仍只包含成功分析，失败股票以独立失败清单展示，不记为观望、无评分、不进入回测。全部失败时也保存失败说明；如开启通知则发送失败清单。消息长度预算与分段规则保持不变。Tushare 的频率超限按限流处理，不再进入长期权限熔断；明确无访问权限仍按权限不足降级。
 
+公共大盘上下文在批量预取阶段按市场和目标交易日各准备一次，再启动个股计时，不占用每只股票的 `PER_STOCK_TIMEOUT_SECONDS` 预算。预取仍受现有超时和工作线程隔离约束；准备未完成时，本轮个股使用“无公共上下文”继续，不再次进入生成锁。失败清单移到汇总报告开头，首段即可看到未完成的股票。
+
+指数不会因首个来源返回一条记录就停止补源：所有来源共用 12 秒等待预算，单源最多 4 秒，保留每个指数的一整行来源数据，不跨日拼接字段。A 股六个主要指数未完整覆盖时，即便其中一个已验证，也不会启用市场评分。独立验证继续要求实际来源、交易日及有效时间戳；完整收盘日线按交易所收盘边界判断，缺少时间的盘中行情仍不通过。日线与实时行情、实际数据日期及来源分别展示，缺失值保持缺失。振幅由有效最高、最低及昨收计算，不能用默认 0 占位。
+
+通过验证的个股同样展示期望交易日、提供者日期/时间和主备来源；验证成功不会隐藏证据。盘中、午间休市与收盘集合竞价使用“盘中观察”，避免在收盘前使用全日复盘口径。
+
 公司新闻维度拒绝无直接公司关联的填充消息、其他代码的负面标题、乱码、AI 目标价二次稿及标题明确指向旧年份的无日期研报；不补造发布日期。检索材料不足会明确保留为空。
 
+无日期研报标题中的 `YYMMDD` / `YYYYMMDD` 分隔日期也用于识别过期材料，股票代码本身不当日期，标题日期不回填为发布日期。市场新闻额外排除入门问答、股池营销及明显情绪化标题，多个检索词的结果统一去重；原始来源、日期和链接仍保留。
+
 GitHub 定时只运行默认分支，手动选择优化分支不会更新 main 的定时任务。运行标题保留实际触发 cron，漏跑检查不会把延迟的盘后任务计作盘前任务。运行摘要记录事件、cron、分支、提交、新闻策略、成功/未完成数量及企业微信 API 接受段数；接口接受不等于客户端确认收到。
+
+企业微信逐页记录 `delivery_id`（本次发送）、`report_id`（内容标识）、`page`、UTF-8 `bytes`、完整内容 `sha256` 及 `accepted` / `failed` / `unknown_transport` 状态，不记录正文或凭据。网络超时不自动重发，以免接口已受理但响应丢失时重复推送；其余页继续发送。对照页码和内容摘要可区分同一页重复发送与不同页。Actions 摘要只读取普通日志，并按发送与页码去重，避免普通和调试日志造成双倍计数。分页上限仍包含页码标记。
 
 新增只读 `Analysis schedule diagnostics` 工作流在北京时间工作日 10:07、20:07 检查当日计划时段的运行记录，可手动运行。只使用 GitHub 自动生成的 `github.token`（Actions/Contents 只读），无需业务 Secrets，不调用股票接口、不自动补发。缺失、失败或超过等待窗口仍在运行时，以失败的检查结果提示维护者。该检查自身也依赖 GitHub 调度，不承诺准点或保证不漏跑；需要严格准点时应另行配置外部调度。合并前该新工作流的定时与手动入口均尚未在默认分支生效。
 
 Completed daily bars retain their real dates and sources without fabricated provider timestamps. Current-day auction observations remain separate. Independent cross-checks still gate confidence. Invalid zero index prices and empty/placeholder breadth and rankings remain unavailable. Unverified market reports use deterministic observations with no model allocation; verified quotes retain the model path. Incomplete stocks appear separately without scores or backtest records. Rate-limit errors no longer cause permission quarantine. Company evidence rejects unrelated negative headlines, garbled text, secondary AI target-price pages and explicitly old undated research. Clocks and pre-market language follow the market session.
+
+Shared market context is prepared once per market/session before individual stock deadlines start. A timed-out preparation remains unavailable for that batch instead of restarting under every stock's budget. Incomplete targets appear near the report header. Index sources share a 12-second budget with at most four seconds per source; partial coverage is supplemented using complete source rows, never mixed across sessions. All six CN main indices must be covered before market scoring can be enabled. Reports retain actual dates, snapshot types and sources; amplitude is derived from valid high/low/previous-close values. Verified stocks also expose both feeds and provider time. Intraday, lunch and closing-auction reports use observation headings.
+
+Market searches reject educational Q&A, promotional stock pools and sensational filler, then deduplicate across queries. Undated research with a clearly old compact date in its title is rejected without inventing a publication date. Each WeChat page logs a delivery ID, report ID, page number, UTF-8 byte size, SHA-256 and outcome without logging text or credentials. Transport uncertainty is not automatically retried. Summaries exclude debug duplicates and count unique delivery/page outcomes; API acceptance still does not prove client receipt.
 
 The read-only schedule diagnostic checks weekday expected runs at 10:07 and 20:07 Beijing time, using only the ephemeral GitHub Actions token. It never dispatches analysis or business notifications, needs no business Secrets, and itself depends on GitHub scheduling. Run summaries distinguish scheduled/manual branches, partial results and API acceptance. A successful request does not prove client receipt; neither this check nor GitHub cron guarantees punctual delivery. New schedules take effect only after review and merge into the default branch.
 
@@ -105,6 +119,7 @@ Run the focused offline checks from the repository root:
 ```bash
 python -m pytest tests/test_analysis_schedule_policy.py tests/test_analysis_data_integrity.py tests/test_wechat_complete_reports.py
 python -m pytest tests/test_quote_provider_validation.py tests/test_report_source_provenance.py
+python -m pytest tests/test_intraday_delivery_followups.py tests/test_premarket_quality_followups.py
 python -m pytest tests/test_fundamental_context.py tests/test_fundamental_timeout_guard.py tests/test_fundamental_adapter.py tests/test_fundamental_adapter_contracts.py tests/test_chip_distribution_manager.py tests/test_search_news_freshness.py tests/test_notification_sender.py
 python scripts/generate_notification_actions_env_table.py --check
 ```

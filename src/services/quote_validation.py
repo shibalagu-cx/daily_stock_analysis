@@ -128,6 +128,10 @@ def compare_quotes(primary, secondary, primary_quality, secondary_quality):
 def guard_unverified_result(result, quote):
     """Enforce public output restrictions after model and strategy adjustments."""
     quality = getattr(quote, "quality_verification", None) or {"status": "unverified"}
+    dashboard = getattr(result, "dashboard", None)
+    dashboard = dashboard if isinstance(dashboard, dict) else {}
+    result.dashboard = dashboard
+    dashboard["quote_validation"] = dict(quality)
     if quality.get("status") == "verified":
         return
     english = getattr(result, "report_language", "zh") == "en"
@@ -142,9 +146,6 @@ def guard_unverified_result(result, quote):
     result.buy_reason = reason
     result.analysis_summary = reason
     result.risk_warning = reason + " " + str(getattr(result, "risk_warning", "") or "")
-    dashboard = result.dashboard if isinstance(result.dashboard, dict) else {}
-    result.dashboard = dashboard
-    dashboard["quote_validation"] = quality
     dashboard["sentiment_score"] = 50
     core = dashboard.get("core_conclusion")
     if not isinstance(core, dict):

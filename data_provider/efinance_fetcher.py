@@ -70,7 +70,7 @@ from .base import (
 from .realtime_types import (
     UnifiedRealtimeQuote, RealtimeSource,
     get_realtime_circuit_breaker,
-    safe_float, safe_int  # 使用统一的类型转换函数
+    safe_float, safe_int, provider_session_metadata  # 使用统一的类型转换函数
 )
 
 
@@ -1099,6 +1099,9 @@ class EfinanceFetcher(BaseFetcher):
                 results.append({
                     'code': full_code,
                     'name': name,
+                    'source': 'eastmoney',
+                    **provider_session_metadata(
+                        date_value=item.get('日期'), time_value=item.get('时间'), timestamp_value=item.get('更新时间')),
                     'current': current,
                     'change': change_amount,
                     'change_pct': change_pct,

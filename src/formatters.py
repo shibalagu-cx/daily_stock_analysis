@@ -353,7 +353,10 @@ def format_report_evidence(result, language="zh") -> str:
         lines.append(f"{'Provider date / time' if english else '上游实际日期 / 时间'}: {quality.get('quote_date') or 'N/A'} / {quality.get('provider_timestamp') or 'N/A'}")
         if quality.get("snapshot_kind") == "daily_close":
             lines.append("Snapshot: completed daily bar; no realtime timestamp inferred." if english else "快照类型：已完成日线；不推定实时行情时间戳。")
-        if quality.get("status") != "verified":
+        if quality.get("status") == "verified":
+            label = "Independent verification passed" if english else "独立来源验证通过"
+            lines.append(f"✅ {label}: {quality.get('source') or 'N/A'} / {quality.get('backup_source') or 'N/A'}")
+        else:
             reasons = {
                 "missing_provider_date": "上游行情日期缺失", "missing_provider_timestamp": "上游行情时间缺失",
                 "wrong_trading_session": "行情交易日不匹配", "stale_quote": "行情尚未更新至有效时点",

@@ -2406,8 +2406,12 @@ class StockAnalysisPipeline:
         *,
         force_refresh: bool = False,
         target_date: Optional[date] = None,
+        use_batch_cache: bool = True,
     ) -> Optional[DailyMarketContext]:
         """Load/generate today's market context when market review is explicitly enabled."""
+        prepared = getattr(self, "_batch_market_contexts", {})
+        if use_batch_cache and not force_refresh and (market, target_date) in prepared:
+            return prepared[(market, target_date)]
         if getattr(self, "daily_market_context_enabled", True) is not True:
             return None
         if getattr(self.config, "daily_market_context_enabled", True) is not True:
@@ -4040,6 +4044,28 @@ class StockAnalysisPipeline:
         
         results: List[AnalysisResult] = []
         self._last_run_failures = []
+        # Shared market preparation has its own prefetch budget, before stock
+        # timers start. A timed-out preparation stays unavailable for this batch;
+        # stocks must not re-enter the generation lock and consume their budget.
+        prepared_contexts = {}
+        if not dry_run:
+            for idx, code in enumerate(stock_codes):
+                target = analysis_targets[idx] if analysis_targets is not None else None
+                market = "cn" if target is not None and target.asset_type == ParseStatus.INDEX else get_market_for_stock(normalize_stock_code(code))
+                target_date = self._resolve_resume_target_date(code, current_time=resume_reference_time, analysis_target=target)
+                prepared_contexts[(market, target_date)] = None
+        self._batch_market_contexts = prepared_contexts
+
+        def prepare_batch(_):
+            self._prefetch_batch_data(stock_codes, dry_run)
+            for (market, target_date) in prepared_contexts:
+                if _is_current_stock_cancelled():
+                    break
+                context = self._load_daily_market_context(market, target_date=target_date, use_batch_cache=False)
+                if not _is_current_stock_cancelled():
+                    prepared_contexts[(market, target_date)] = context
+                    logger.info("Batch market context region=%s session=%s status=%s", market, target_date,
+                                "ready" if context is not None else "unavailable")
 
         # 使用线程池并发处理，并为单只股票卡死提供有界超时隔离
         # 注意：max_workers 设置较低（默认3）以避免触发反爬
@@ -4052,12 +4078,12 @@ class StockAnalysisPipeline:
             if len(stock_codes) >= 5 or not dry_run:
                 if isinstance(executor, _DaemonThreadStockExecutor):
                     prefetch = executor.submit_prefetch(
-                        lambda _: self._prefetch_batch_data(stock_codes, dry_run)
+                        prepare_batch
                     )
                     if prefetch is not None:
                         prefetch.result()
                 else:
-                    self._prefetch_batch_data(stock_codes, dry_run)
+                    prepare_batch("prefetch")
 
             future_to_code = {}
             for idx, code in enumerate(stock_codes):
@@ -4126,6 +4152,7 @@ class StockAnalysisPipeline:
 
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
+            self._batch_market_contexts = {}
 
         if not dry_run:
             known = {r.code for r in results} | {r["code"] for r in self._last_run_failures}

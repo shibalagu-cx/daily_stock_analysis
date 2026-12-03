@@ -603,7 +603,9 @@ jobs:
           import os
           from pathlib import Path
           from scripts.check_analysis_schedule import summarize_analysis_log
-          text = '\n'.join(p.read_text(encoding='utf-8', errors='replace') for p in Path('logs').glob('stock_analysis_*.log'))
+          # Each INFO event is also present in the debug file; count it once.
+          files = sorted(p for p in Path('logs').glob('stock_analysis_*.log') if '_debug_' not in p.name)
+          text = '\n'.join(p.read_text(encoding='utf-8', errors='replace') for p in files)
           summary = summarize_analysis_log(text, os.environ['ANALYSIS_STEP_OUTCOME'])
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
               stream.write(summary)

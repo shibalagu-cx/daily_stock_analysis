@@ -381,6 +381,8 @@ class YfinanceFetcher(BaseFetcher):
         return {
             'code': return_code,
             'quote_date': pd.Timestamp(hist.index[-1]).date().isoformat(),
+            'snapshot_kind': 'daily_close',
+            'source': 'yfinance',
             'name': name,
             'current': price,
             'change': change,

@@ -11,6 +11,7 @@ import base64
 import hashlib
 import requests
 import time
+import uuid
 from typing import Optional
 
 from src.config import Config
@@ -92,7 +93,7 @@ class WechatSender:
             return self._send_wechat_chunked(sanitized_content, max_bytes, timeout_seconds=timeout_seconds)
         
         try:
-            return self._send_wechat_message(sanitized_content, timeout_seconds=timeout_seconds)
+            return self._send_wechat_pages([sanitized_content], timeout_seconds=timeout_seconds)
         except Exception as e:
             logger.error(f"Failed to send WeChat Work message: {e}")
             return False
@@ -170,16 +171,30 @@ class WechatSender:
             chunks = chunk_content_by_sentences(content, max_bytes)
         except ValueError:
             return self._send_report_file(content, timeout_seconds=timeout_seconds)
+        return self._send_wechat_pages(chunks, timeout_seconds=timeout_seconds)
+
+    def _send_wechat_pages(self, chunks, *, timeout_seconds=None) -> bool:
+        """Trace each attempt without logging report text or retrying uncertain sends."""
+        delivery_id = uuid.uuid4().hex[:12]
+        report_id = hashlib.sha256("".join(chunks).encode("utf-8")).hexdigest()[:16]
         total_chunks = len(chunks)
+        logger.info("WeChat Work delivery started delivery_id=%s report_id=%s pages=%d",
+                    delivery_id, report_id, total_chunks)
         success_count = 0
         for i, chunk in enumerate(chunks):
+            status = "failed"
             try:
                 if self._send_wechat_message(chunk, timeout_seconds=timeout_seconds):
                     success_count += 1
-                else:
-                    logger.error(f"WeChat Work chunk {i+1}/{total_chunks} send failed")
+                    status = "accepted"
             except requests.RequestException:
-                logger.error("WeChat Work chunk %d/%d transport failed", i + 1, total_chunks)
+                status = "unknown_transport"
+            except Exception as exc:
+                logger.error("WeChat Work page failed error_type=%s", type(exc).__name__)
+            log = logger.info if status == "accepted" else logger.error
+            payload = chunk.encode("utf-8")
+            log("WeChat Work delivery page status=%s delivery_id=%s report_id=%s page=%d/%d bytes=%d sha256=%s",
+                status, delivery_id, report_id, i + 1, total_chunks, len(payload), hashlib.sha256(payload).hexdigest())
             if i < total_chunks - 1:
                 time.sleep(1)
         return success_count == len(chunks)

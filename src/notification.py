@@ -488,6 +488,9 @@ class NotificationService(
             lines.extend([status_line, ""])
         elif lines and lines[-1] != "":
             lines.append("")
+        failures = format_analysis_failures(results, report_language)
+        if failures:
+            lines.extend([failures, ""])
 
     def _should_show_llm_model(self) -> bool:
         return bool(getattr(self._config, "report_show_llm_model", self._report_show_llm_model))
@@ -1180,7 +1183,6 @@ class NotificationService(
             f"*{labels['generated_at_label']}：{get_market_now('cn').strftime('%Y-%m-%d %H:%M:%S')}*",
         ])
 
-        report_lines.extend(["", format_analysis_failures(results, report_language)])
         return "\n".join(report_lines)
 
     @staticmethod
@@ -1697,7 +1699,6 @@ class NotificationService(
         if models:
             report_lines.append(f"*{labels['analysis_model_label']}：{', '.join(models)}*")
 
-        report_lines.extend(["", format_analysis_failures(results, report_language)])
         return "\n".join(report_lines)
 
     def generate_wechat_dashboard(self, results: List[AnalysisResult]) -> str:
@@ -1894,7 +1895,6 @@ class NotificationService(
         if models:
             lines.append(f"*{labels['analysis_model_label']}: {', '.join(models)}*")
 
-        lines.extend(["", format_analysis_failures(results, report_language)])
         content = "\n".join(lines)
 
         return content
@@ -1970,7 +1970,6 @@ class NotificationService(
             f"*{labels['details_report_hint']} reports/report_{report_date.replace('-', '')}.md*"
         ])
 
-        lines.extend(["", format_analysis_failures(results, report_language)])
         content = "\n".join(lines)
 
         return content
@@ -2038,7 +2037,6 @@ class NotificationService(
         models = self._collect_models_used(results)
         if models:
             lines.append(f"*{labels['analysis_model_label']}: {', '.join(models)}*")
-        lines.extend(["", format_analysis_failures(results, report_language)])
         return "\n".join(lines)
 
     def generate_single_stock_report(self, result: AnalysisResult) -> str:

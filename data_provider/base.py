@@ -3571,70 +3571,116 @@ class DataFetcherManager:
         logger.info(f"[stock name] batch fetch completed, succeeded {len(result)}/{len(stock_codes)}")
         return result
 
-    def _validate_index_quotes(self, data, primary_name: str, region: str):
-        """Retain original index rows and attach bounded backup verification."""
+    def _validate_index_quotes(self, data, primary_name: str, region: str, *, provider_batches=None):
+        """Select whole source rows, preserving each date and independent evidence."""
         from types import SimpleNamespace
-        from src.core.trading_calendar import build_market_phase_context, get_market_now
-        from src.services.quote_validation import assess_quote, compare_quotes
+        from src.core.trading_calendar import build_market_phase_context, get_market_now, _session_open_close_for_today
+        from src.services.quote_validation import assess_quote, compare_quotes, number
 
-        backup_rows = {}
-        for fetcher in self._get_fetchers_snapshot():
-            if fetcher.name == primary_name or not callable(getattr(fetcher, "get_main_indices", None)):
-                continue
-            backup, _, _ = self._run_with_timeout(
-                lambda f=fetcher: f.get_main_indices(region=region), 2.0, "index_cross_check",
-                quarantine_key=(fetcher.name, "index_cross_check"),
-            )
-            if isinstance(backup, list):
-                backup_rows = {row.get("code"): row for row in backup}
-            break
+        batches = provider_batches if provider_batches is not None else [(primary_name, data)]
         market = region if region in {"cn", "us", "hk", "jp", "kr", "tw"} else None
         now = get_market_now(market)
         phase = build_market_phase_context(market=market, current_time=now)
         session = phase.effective_daily_bar_date if phase.phase in {"premarket", "non_trading"} else phase.session_date
+        session_close = None
+        try:
+            _, session_close = _session_open_close_for_today(market, now.replace(year=session.year, month=session.month, day=session.day))
+        except Exception as exc:
+            logger.debug("Index session close unavailable region=%s error_type=%s", region, type(exc).__name__)
+
+        def identity(row):
+            code = str(row.get("code") or "")
+            return code.lower().removeprefix("sh").removeprefix("sz").split(".")[0] if region == "cn" else code
 
         def as_quote(row):
             return SimpleNamespace(**{**row, "price": row.get("current"), "pre_close": row.get("prev_close")})
 
-        result = []
-        for row in data:
-            quote = as_quote(row)
-            quality = assess_quote(quote, session_date=session.isoformat(), now=now)
+        def check(row):
+            quality = assess_quote(as_quote(row), session_date=session.isoformat(), now=now,
+                                   session_close=session_close, max_age_seconds=600, require_timestamp=True)
+            if any(number(row.get(key)) is None or number(row.get(key)) <= 0 for key in ("open", "high", "low")):
+                quality["issues"].append("incomplete_ohlc")
             if phase.is_trading_day is None:
                 quality["issues"].append("calendar_unverified")
-            backup_row = backup_rows.get(row.get("code"))
-            if backup_row:
-                backup_quote = as_quote(backup_row)
-                quality = compare_quotes(quote, backup_quote, quality,
-                                         assess_quote(backup_quote, session_date=session.isoformat(), now=now))
+            quality["source"] = row["source"]
+            return quality
+
+        expected = {"000001", "399001", "399006", "000688", "000016", "000300"} if region == "cn" else set()
+        candidates = {}
+        source_names = {"TushareFetcher": "tushare", "AkshareFetcher": "sina", "EfinanceFetcher": "eastmoney",
+                        "TickFlowFetcher": "tickflow", "YfinanceFetcher": "yfinance"}
+        for provider, rows in batches:
+            for row in rows:
+                if not isinstance(row, dict) or not row.get("code"):
+                    continue
+                key = identity(row)
+                # Keep the original primary's unknown symbols for compatibility;
+                # CN fallback rows may add only registered main indices.
+                if region == "cn" and key not in expected and provider != primary_name:
+                    continue
+                enriched = {**row, "source": row.get("source") or source_names.get(provider, provider)}
+                candidates.setdefault(key, []).append((enriched, check(enriched)))
+
+        coverage = not expected or expected.issubset({key for key, rows in candidates.items()
+            if any(number(row.get("current")) is not None and number(row.get("current")) > 0 for row, _ in rows)})
+        result = []
+        for key, rows in candidates.items():
+            def rank(candidate):
+                row, quality = candidate
+                return (bool(number(row.get("current")) and number(row.get("current")) > 0), not quality["issues"],
+                        quality.get("quote_date") == session.isoformat(), -len(quality["issues"]),
+                        str(quality.get("provider_timestamp") or ""), str(quality.get("quote_date") or ""))
+            row, quality = max(rows, key=rank)
+            attempts = []
+            for backup, backup_quality in rows:
+                if backup["source"] == row["source"]:
+                    continue
+                attempts.append({"source": backup["source"], "issues": backup_quality["issues"]})
+                compared = compare_quotes(as_quote(row), as_quote(backup), quality, backup_quality)
+                if compared["status"] == "verified":
+                    quality = {**compared, "backup_source": backup["source"]}
+                    break
+                if "backup_source_disagreement" in compared["issues"]:
+                    quality = compared
+            if quality["status"] != "verified" and not quality["issues"]:
+                quality["issues"].append("no_verified_independent_backup")
+            quality.update(attempts=attempts, coverage_complete=coverage)
             result.append({**row, "quality_verification": quality})
         return result
 
     def get_main_indices(self, region: str = "cn") -> List[Dict[str, Any]]:
-        """获取主要指数实时行情（自动切换数据源）"""
+        """Fill partial coverage and verify within a shared 12-second source budget."""
+        fetchers = []
         if region == "cn":
             tickflow_fetcher = self._get_tickflow_fetcher()
             if tickflow_fetcher is not None:
-                try:
-                    data = tickflow_fetcher.get_main_indices(region=region)
-                    if data:
-                        logger.info("[TickFlowFetcher] fetched index quotes")
-                        return self._validate_index_quotes(data, tickflow_fetcher.name, region)
-                except Exception as e:
-                    logger.warning(f"[TickFlowFetcher] failed to fetch index quotes: {e}")
-
-        for fetcher in self._fetchers:
-            if region == "cn" and fetcher.name == "TickFlowFetcher":
+                fetchers.append(tickflow_fetcher)
+        fetchers.extend(f for f in self._get_fetchers_snapshot() if f.name not in {v.name for v in fetchers})
+        batches, result = [], []
+        deadline = time.monotonic() + 12.0
+        for fetcher in fetchers:
+            method = getattr(fetcher, "get_main_indices", None)
+            if not callable(method):
                 continue
-            try:
-                data = fetcher.get_main_indices(region=region)
-                if data:
-                    logger.info(f"[{fetcher.name}] fetched index quotes")
-                    return self._validate_index_quotes(data, fetcher.name, region)
-            except Exception as e:
-                logger.warning(f"[{fetcher.name}] failed to fetch index quotes: {e}")
-                continue
-        return []
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            data, error, elapsed = self._run_with_timeout(lambda m=method: m(region=region), min(4.0, remaining),
+                "market_indices", quarantine_key=(fetcher.name, "market_indices"))
+            logger.info("Index source provider=%s region=%s rows=%d elapsed_ms=%d status=%s",
+                        fetcher.name, region, len(data) if isinstance(data, list) else 0, elapsed, "failed_or_timeout" if error else "complete")
+            if isinstance(data, list) and data:
+                batches.append((fetcher.name, data))
+                result = self._validate_index_quotes(batches[0][1], batches[0][0], region, provider_batches=batches)
+                if result and all(row["quality_verification"]["status"] == "verified"
+                                  and row["quality_verification"]["coverage_complete"] for row in result):
+                    break
+        for row in result:
+            quality = row["quality_verification"]
+            logger.info("Index validation code=%s source=%s provider_date=%s provider_timestamp=%s status=%s issues=%s coverage_complete=%s",
+                        row["code"], row["source"], quality["quote_date"], quality["provider_timestamp"],
+                        quality["status"], quality["issues"], quality["coverage_complete"])
+        return result
 
     def get_market_stats(
         self, *, purpose: str = "unspecified", include_provider: bool = False, allow_cache: bool = True,

@@ -10,8 +10,21 @@ from zoneinfo import ZoneInfo
 def summarize_analysis_log(text, outcome):
     import re
     totals = re.findall(r"Succeeded: (\d+), failed: (\d+)", text)
-    accepted = len(re.findall(r"WeChat Work message sent successfully", text))
-    errors = len(re.findall(r"WeChat Work (?:returned error|request failed|message send failed)", text))
+    # Identical records can occur in both INFO and DEBUG logs or repeated input.
+    records = list(dict.fromkeys(text.splitlines()))
+    pages = set()
+    for line in records:
+        match = re.search(r"WeChat Work delivery page status=accepted delivery_id=(\w+).*? page=(\d+/\d+)", line)
+        if match:
+            pages.add(match.groups())
+    accepted = len(pages) if pages else sum("WeChat Work message sent successfully" in line for line in records)
+    delivery_errors = {m.groups() for line in records if (m := re.search(
+        r"WeChat Work delivery page status=(?:failed|unknown_transport) delivery_id=(\w+).*? page=(\d+/\d+)", line))}
+    has_delivery_records = any("WeChat Work delivery page status=" in line for line in records)
+    errors = len(delivery_errors) if has_delivery_records else sum(bool(re.search(
+        r"WeChat Work (?:returned error|request failed|message send failed)", line)) for line in records)
+    if has_delivery_records:
+        accepted = len(pages)
     rows = ["## Analysis outcome", "", f"- Workflow step: **{outcome}**"]
     if totals:
         success, incomplete = totals[-1]

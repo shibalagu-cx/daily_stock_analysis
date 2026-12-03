@@ -3578,11 +3578,25 @@ class SearchService:
                 secondary_ai = bool(re.search(r"AI\s*分析.*目标价|AI\s+analysis.*target", title, re.I))
                 old_year = re.search(r"(?<!\d)(20\d{2})(?!\d)", title)
                 old_undated = not item.published_date and old_year and int(old_year.group(1)) < (datetime.now().date() - timedelta(days=cls.ANALYTICAL_INTEL_LOOKBACK_DAYS)).year
+                # Research archives often encode YYMMDD between separators.
+                # This is rejection evidence only, never a publication date.
+                if not item.published_date:
+                    for compact in re.findall(r"[-_—/](\d{8}|\d{6})(?=[-_—/]|$)", title):
+                        if compact == stock_code:
+                            continue
+                        try:
+                            day = datetime.strptime(compact, "%Y%m%d" if len(compact) == 8 else "%y%m%d").date()
+                            old_undated = old_undated or day < datetime.now().date() - timedelta(days=cls.ANALYTICAL_INTEL_LOOKBACK_DAYS)
+                        except ValueError:
+                            pass
+                market_noise = dimension == "market_news" and bool(re.search(
+                    r"最简单的办法|叩富问财|新股民关心.*老股民|彻底不装了|狂抛|股池|稳赚|翻倍秘诀|大涨是假象|下午.*变脸|how to (?:buy|read|trade) stocks|stock market for beginners",
+                    title + " " + (item.source or ""), re.I))
                 foreign_codes = set(re.findall(r"(?<!\d)(?:00|30|60|68|83|87)\d{4}(?!\d)", title)) - {stock_code}
                 company_dimension = dimension in {"latest_news", "announcements", "risk_check"} and not cls.is_index_or_etf(stock_code, stock_name)
                 direct = item.relevance_category == cls._DIRECT_NEWS_CATEGORY and (item.relevance_score or 0) > 0
                 names_company = bool(stock_code and stock_code in title or stock_name and stock_name in title)
-                if garbled or secondary_ai or old_undated or (company_dimension and (not direct or (foreign_codes and not names_company))):
+                if garbled or secondary_ai or old_undated or market_noise or (company_dimension and (not direct or (foreign_codes and not names_company))):
                     dropped_low_quality += 1
                     continue
             is_official_source = cls._is_trusted_official_news_source(item)
@@ -4483,6 +4497,8 @@ class SearchService:
                     admitted_response = self._filter_ranked_news_for_context(
                         ranked_response,
                         log_scope=f"{stock_code}:{provider.name}:stock_news",
+                        stock_code=stock_code, stock_name=stock_name,
+                        dimension="market_news" if stock_code == "market" else "",
                     )
                     admitted_response = self._deduplicate_news_response(
                         admitted_response,

@@ -1220,25 +1220,29 @@ class TushareFetcher(BaseFetcher):
                         change_pct = safe_float(row.get('pct_chg'))
                         if current is None or current <= 0 or change_pct is None:
                             continue
-                        prev_close = safe_float(row.get('pre_close'), default=0.0)
+                        prev_close = safe_float(row.get('pre_close'))
                         change_val = safe_float(row.get('change'))
                         if change_val is None:
-                            change_val = round(current - prev_close, 4) if prev_close > 0 else 0.0
-                        amount_val = safe_float(row.get('amount'), default=0.0)
+                            change_val = round(current - prev_close, 4) if prev_close and prev_close > 0 else None
+                        amount_val = safe_float(row.get('amount'))
+                        high, low = safe_float(row.get('high')), safe_float(row.get('low'))
 
                         results.append({
                             'code': ts_code.split('.')[0], # 兼容 sh000001 格式需转换，这里保持纯数字
                             'name': name,
+                            'quote_date': row_date.isoformat(),
+                            'snapshot_kind': 'daily_close',
+                            'source': 'tushare',
                             'current': current,
                             'change': change_val,
                             'change_pct': change_pct,
-                            'open': safe_float(row.get('open'), default=0.0),
-                            'high': safe_float(row.get('high'), default=0.0),
-                            'low': safe_float(row.get('low'), default=0.0),
+                            'open': safe_float(row.get('open')),
+                            'high': high,
+                            'low': low,
                             'prev_close': prev_close,
-                            'volume': safe_float(row.get('vol'), default=0.0),
-                            'amount': amount_val * 1000, # 千元转元
-                            'amplitude': 0.0 # Tushare index_daily 不直接返回振幅
+                            'volume': safe_float(row.get('vol')),
+                            'amount': amount_val * 1000 if amount_val is not None else None,
+                            'amplitude': (high - low) / prev_close * 100 if high and low and prev_close and prev_close > 0 and high >= low > 0 else None,
                         })
                 except TusharePermissionError:
                     return None

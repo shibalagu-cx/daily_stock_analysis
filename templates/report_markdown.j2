@@ -5,6 +5,9 @@
 {% if market_status_line %}
 {{ market_status_line }}
 {% endif %}
+{% if failure_report %}
+{{ failure_report }}
+{% endif %}
 
 ## 📊 {{ labels.summary_heading }}
 
@@ -258,8 +261,4 @@
 *{{ labels.generated_at_label }}：{{ report_timestamp }}*
 {% if show_llm_model and models_used %}
 *{{ labels.analysis_model_label }}：{{ models_used|join(', ') }}*
-{% endif %}
-
-{% if failure_report %}
-{{ failure_report }}
 {% endif %}

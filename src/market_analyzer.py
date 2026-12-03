@@ -24,7 +24,7 @@ import pandas as pd
 from src.agent.provider_trace import resolved_model_provider_identity
 from src.config import get_config
 from src.report_language import normalize_report_language
-from src.search_service import SearchService
+from src.search_service import SearchService, SearchResponse
 from src.core.market_profile import get_profile, MarketProfile
 from src.core.market_strategy import get_market_strategy_blueprint
 from src.core.trading_calendar import get_market_now, build_market_phase_context
@@ -190,6 +190,10 @@ class MarketIndex:
     amplitude: Optional[float] = None       # 振幅(%)
     
     quality_verification: Optional[Dict[str, Any]] = None
+    quote_date: Optional[str] = None
+    provider_timestamp: Optional[str] = None
+    snapshot_kind: Optional[str] = None
+    source: Optional[str] = None
 
     def __post_init__(self):
         for key in ("current", "open", "high", "low", "prev_close"):
@@ -199,7 +203,11 @@ class MarketIndex:
             setattr(self, key, number(getattr(self, key)))
         if self.current is None:
             self.change = self.change_pct = None
-        if self.high is None or self.low is None:
+        if self.high is None or self.low is None or self.high < self.low:
+            self.amplitude = None
+        elif self.prev_close and self.high >= self.low:
+            self.amplitude = (self.high - self.low) / self.prev_close * 100
+        elif self.amplitude == 0 and self.high != self.low:
             self.amplitude = None
 
     def to_dict(self) -> Dict[str, Any]:
@@ -207,12 +215,17 @@ class MarketIndex:
             'code': self.code,
             'name': self.name,
             'quality_verification': self.quality_verification,
+            'quote_date': self.quote_date,
+            'provider_timestamp': self.provider_timestamp,
+            'snapshot_kind': self.snapshot_kind,
+            'source': self.source,
             'current': self.current,
             'change': self.change,
             'change_pct': self.change_pct,
             'open': self.open,
             'high': self.high,
             'low': self.low,
+            'prev_close': self.prev_close,
             'volume': self.volume,
             'amount': self.amount,
             'amplitude': self.amplitude,
@@ -765,6 +778,10 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                         volume=item['volume'],
                         amount=item['amount'],
                         quality_verification=item.get("quality_verification"),
+                        quote_date=item.get("quote_date"),
+                        provider_timestamp=item.get("provider_timestamp"),
+                        snapshot_kind=item.get("snapshot_kind"),
+                        source=item.get("source"),
                         amplitude=item['amplitude']
                     )
                     indices.append(index)
@@ -939,6 +956,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         except Exception as e:
             logger.error("[Market] %s action=search_market_news status=failed error=%s", self._log_context(), e)
         
+        if all_news:
+            response = SearchResponse(query="market", results=all_news, provider="market")
+            response = SearchService._filter_ranked_news_for_context(response, log_scope="market:combined", dimension="market_news")
+            response = SearchService._deduplicate_news_response(self.search_service, response, max_results=len(all_news))
+            all_news = response.results
         return all_news
     
     def generate_market_review(self, overview: MarketOverview, news: List) -> str:
@@ -2027,6 +2049,12 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 f"{self._format_optional_number(idx.open)} | {self._format_optional_number(idx.high)} | "
                 f"{self._format_optional_number(idx.low)} | {self._format_optional_pct(idx.amplitude)} | {amount_str} |"
             )
+        if any(idx.quote_date or idx.provider_timestamp or idx.source for idx in overview.indices):
+            lines.append("")
+            for idx in overview.indices:
+                quality = idx.quality_verification or {}
+                kind = ("daily bar" if self._get_review_language() == "en" else "日线") if idx.snapshot_kind == "daily_close" else ("quote" if self._get_review_language() == "en" else "行情")
+                lines.append(f"- {idx.name}: {kind} / {idx.quote_date or quality.get('quote_date') or 'N/A'} / {idx.source or quality.get('source') or 'N/A'} / {idx.provider_timestamp or 'N/A'}")
         return "\n".join(lines)
 
     def _build_sector_block(self, overview: MarketOverview) -> str:
@@ -2080,7 +2108,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             ]
         else:
             lines = [
-                "#### 近三日市场线索",
+                "#### 检索窗口内市场线索",
             ]
 
         for idx, item in enumerate(news[:5], 1):
@@ -2725,7 +2753,10 @@ Market conditions can change quickly. The data above is for reference only and d
         return build_market_phase_context(market=self.region, current_time=get_market_now(self.region))
 
     def _phase_report_text(self, text):
-        if self._review_phase().phase != "premarket":
+        phase = self._review_phase().phase
+        if phase in {"intraday", "lunch_break", "closing_auction"}:
+            return text.replace("大盘复盘", "盘中观察").replace("Market Recap", "Intraday Observation")
+        if phase != "premarket":
             return text
         text = (text.replace("明日交易计划", "今日开盘观察计划").replace("明日", "开盘后")
                 .replace("今日市场数据", "上一完整交易日数据（集合竞价另列）")
@@ -2742,6 +2773,7 @@ Market conditions can change quickly. The data above is for reference only and d
             number(idx.current) is not None and idx.current > 0
             and number(idx.change_pct) is not None
             and (idx.quality_verification or {}).get("status") == "verified"
+            and (idx.quality_verification or {}).get("coverage_complete") is not False
             for idx in overview.indices
         )
 
@@ -2777,7 +2809,7 @@ Market conditions can change quickly. The data above is for reference only and d
                   if english else "重要市场行情尚未交叉验证；仅作中性观察，暂不提供具体仓位建议。")
         stats = ("Breadth and turnover: unavailable or not yet published; zero placeholders are not observations."
                  if english else "市场宽度、成交额：缺失或尚未形成；不将占位零值当作真实统计。")
-        heading = f"## {overview.date} {self._get_market_scope_name()} {title}" if premarket else self._get_review_title(overview.date) + (" · Unverified data" if english else " · 数据未验证")
+        heading = f"## {overview.date} {self._get_market_scope_name()} {title}" if premarket else self._phase_report_text(self._get_review_title(overview.date)) + (" · Unverified data" if english else " · 数据未验证")
         rows = [heading, "", "### 1. Market Summary" if english else "### 一、盘面总览", notice,
                 f"{'Reference session' if english else '参考交易日'}: {target}", ""]
         if premarket:
@@ -2786,15 +2818,15 @@ Market conditions can change quickly. The data above is for reference only and d
             rows.append("insufficient index data" if english else "指数数据不足")
         rows.extend(["", "### 2. Major Indices" if english else "### 二、指数结构",
                      self._build_indices_block(overview) or "N/A"])
-        if self.profile.has_market_stats:
-            rows.extend(["", "### 3. Breadth & Liquidity" if english else "### 四、资金与情绪", stats])
         if self.profile.has_sector_rankings:
-            rows.extend(["", "### 4. Sector Highlights" if english else "### 三、板块主线",
+            rows.extend(["", "### 3. Sector Highlights" if english else "### 三、板块主线",
                          "Sector rankings: unavailable or not verified." if english else "板块榜：缺失或尚未验证，暂不判定领涨与领跌。"])
+        if self.profile.has_market_stats:
+            rows.extend(["", "### 4. Breadth & Liquidity" if english else "### 四、资金与情绪", stats])
         valid_news = [item for item in news or [] if self._get_news_field(item, "url")]
         if valid_news:
             rows.extend(["", "### 5. News Catalysts" if english else "### 五、消息催化", self._build_news_block(valid_news)])
-        rows.extend(["", "### 7. Risk Alerts" if english else "### 七、风险提示",
+        rows.extend(["", "### 6. Risk Alerts" if english else "### 六、风险提示",
                      "Wait for complete, independently verified session data." if english else "后续观察：等待完整行情、成交及市场宽度恢复，并完成独立来源交叉验证。",
                      f"*{'Generated' if english else '生成时间'}: {get_market_now(self.region).strftime('%Y-%m-%d %H:%M %Z')}*"])
         return self._with_tw_index_coverage("\n".join(rows), overview)
