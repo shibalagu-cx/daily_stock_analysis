@@ -4644,7 +4644,7 @@ Index text.
         ma.config.report_language = language
         overview = MarketOverview(
             date="2026-11-06",
-            indices=[MarketIndex(quality_verification={"status": "verified"}, code=code, name=code, change_pct=value) for code, value in quotes],
+            indices=[MarketIndex(current=100, quality_verification={"status": "verified"}, code=code, name=code, change_pct=value) for code, value in quotes],
         )
 
         snapshot = ma.build_market_light_snapshot(overview)
@@ -4670,9 +4670,9 @@ Index text.
         overview = MarketOverview(
             date="2026-11-06",
             indices=[
-                MarketIndex(quality_verification={"status": "verified"}, code="SPX", name="S&P 500", change_pct=0.0),
-                MarketIndex(quality_verification={"status": "verified"}, code="IXIC", name="Nasdaq", change_pct=None),
-                MarketIndex(quality_verification={"status": "verified"}, code="VIX", name="VIX", change_pct=20.0),
+                MarketIndex(current=100, quality_verification={"status": "verified"}, code="SPX", name="S&P 500", change_pct=0.0),
+                MarketIndex(current=100, quality_verification={"status": "verified"}, code="IXIC", name="Nasdaq", change_pct=None),
+                MarketIndex(current=100, quality_verification={"status": "verified"}, code="VIX", name="VIX", change_pct=20.0),
             ],
         )
 
@@ -4680,7 +4680,8 @@ Index text.
 
         assert snapshot["dimensions"]["index"] == {"score": 50, "available": True}
         assert snapshot["data_quality"] == "partial"
-        assert snapshot["reasons"] == ["主要指数平均涨跌幅 +0.00%"]
+        assert snapshot["score"] == 50
+        assert "行情验证未完成" in snapshot["reasons"][0]
 
     def test_market_light_score_drop_does_not_trigger_on_vix_change_alone(self):
         from src.core.market_profile import US_PROFILE
@@ -4694,8 +4695,8 @@ Index text.
             ma.build_market_light_snapshot(MarketOverview(
                 date=date,
                 indices=[
-                    MarketIndex(quality_verification={"status": "verified"}, code="SPX", name="S&P 500", change_pct=-0.5),
-                    MarketIndex(quality_verification={"status": "verified"}, code="VIX", name="VIX", change_pct=vix_change),
+                    MarketIndex(current=100, quality_verification={"status": "verified"}, code="SPX", name="S&P 500", change_pct=-0.5),
+                    MarketIndex(current=100, quality_verification={"status": "verified"}, code="VIX", name="VIX", change_pct=vix_change),
                 ],
             ))
             for date, vix_change in [("2026-11-05", 20.0), ("2026-11-06", -20.0)]
@@ -4732,7 +4733,7 @@ Index text.
         overview = MarketOverview(
             date="2026-11-06",
             indices=[
-                MarketIndex(quality_verification={"status": "verified"}, code=code, name=code, change_pct=change)
+                MarketIndex(current=100, quality_verification={"status": "verified"}, code=code, name=code, change_pct=change)
                 for code, change in zip(codes, (1.0, -0.5))
             ],
             up_count=600 if region == "cn" else 0,

@@ -234,7 +234,9 @@ def test_tw_recap_round_trip_through_history_context_and_notification(isolated_d
         assert "TWOII: 行情缺失" in risk_strips[-1]
         assert all("TWOII: 行情缺失" not in strip for strip in risk_strips[:-1])
         if use_llm:
-            assert '<section class="report-fallback">' not in html
+            # Unverified quotes use the deterministic report even when a model is configured.
+            llm.generate_text.assert_not_called()
+            assert "尚未交叉验证" in html
     if regions == "tw":
         assert "[dsa-market-region]: # (tw)" in notifier.send.call_args.args[0]
         service = DailyMarketContextService(

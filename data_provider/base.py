@@ -2473,6 +2473,24 @@ class DataFetcherManager:
         }
         return mapping.get(fetcher_name, fetcher_name.replace("Fetcher", "").lower())
 
+    def select_closed_session_quote(self, stock_code, live_quote, context, *, current_time=None):
+        """Separate a completed analysis session from the current day's auction."""
+        from src.core.trading_calendar import build_market_phase_context, get_market_for_stock, get_market_now
+        from src.services.quote_validation import closed_daily_quote
+        phase = build_market_phase_context(market=get_market_for_stock(stock_code),
+            current_time=get_market_now(get_market_for_stock(stock_code), current_time))
+        if phase.phase not in {"premarket", "non_trading"}:
+            return live_quote
+        closed = closed_daily_quote(stock_code, context, session_date=phase.effective_daily_bar_date.isoformat())
+        if closed is None:
+            return live_quote
+        # A live close from the same completed session is also independent evidence.
+        if live_quote is not None:
+            closed._validation_candidates = [live_quote]
+            closed.separate_live_observation = live_quote.to_dict()
+        logger.info("Analysis snapshot stock=%s kind=daily_close session=%s source=%s", stock_code, closed.quote_date, closed.upstream_source)
+        return closed
+
     def validate_quote_data(self, stock_code: str, quote):
         """Reuse acquired feeds first, then try backups within one two-second budget."""
         from src.core.trading_calendar import (
@@ -2534,19 +2552,34 @@ class DataFetcherManager:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                if not callable(getattr(fetcher, "get_realtime_quote", None)):
+                daily = getattr(quote, "snapshot_kind", None) == "daily_close"
+                method = "get_daily_data" if daily else "get_realtime_quote"
+                if not callable(getattr(fetcher, method, None)):
+                    continue
+                if daily and self._realtime_fetcher_token(fetcher.name) == primary_source:
                     continue
                 if primary_wrapper and primary_wrapper.replace("_", "") in fetcher.name.lower():
                     continue
-                kwargs = {"source": "sina" if primary_source == "tencent" else "tencent"} if fetcher.name == "AkshareFetcher" else {}
+                kwargs = ({"end_date": session.isoformat(), "days": 5} if daily else
+                          {"source": "sina" if primary_source == "tencent" else "tencent"} if fetcher.name == "AkshareFetcher" else {})
                 backup, err, _ = self._run_with_timeout(
-                    lambda f=fetcher, kw=kwargs: self._call_fetcher_method(f, "get_realtime_quote", stock_code, **kw),
+                    lambda f=fetcher, kw=kwargs, m=method: self._call_fetcher_method(f, m, stock_code, **kw),
                     min(1.0, remaining), "quote_cross_check",
                     quarantine_key=(fetcher.name, "quote_cross_check"),
                 )
                 if err:
                     attempts.append({"source": fetcher.name, "issues": ["unavailable_or_timeout"]})
                     continue
+                if daily:
+                    from src.services.quote_validation import closed_daily_quote
+                    if isinstance(backup, pd.DataFrame) and "date" in backup.columns:
+                        rows = backup.sort_values("date").to_dict("records")
+                        backup = closed_daily_quote(stock_code, {
+                            "today": {**rows[-1], "data_source": fetcher.name},
+                            "yesterday": {**rows[-2], "data_source": fetcher.name},
+                        }, session_date=session.isoformat()) if len(rows) >= 2 else None
+                    else:
+                        backup = None
                 if compare(backup, fetcher.name):
                     break
         quality["source"] = primary_source
@@ -2554,8 +2587,8 @@ class DataFetcherManager:
         if quality["status"] != "verified" and not quality["issues"]:
             quality["issues"].append("no_verified_independent_backup")
         quote.quality_verification = quality
-        logger.info("Quote validation stock=%s status=%s session=%s source=%s issues=%s backups=%s",
-                    stock_code, quality["status"], session, primary_source, quality["issues"], attempts)
+        logger.info("Quote validation stock=%s status=%s expected_session=%s provider_date=%s provider_timestamp=%s source=%s issues=%s backups=%s",
+                    stock_code, quality["status"], session, quality.get("quote_date"), quality.get("provider_timestamp"), primary_source, quality["issues"], attempts)
         return quality
 
     def _enrich_realtime_quote(

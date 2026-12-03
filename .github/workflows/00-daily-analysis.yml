@@ -1,4 +1,5 @@
 name: 每日股票分析
+run-name: 每日股票分析 · ${{ github.event_name }} · ${{ github.event.schedule || github.event.inputs.mode || 'full' }}
 
 on:
   # 定时触发：北京时间 08:37 盘前 / 18:17 盘后；按 cron 身份区分模式
@@ -70,6 +71,7 @@ jobs:
         run: python scripts/resolve_news_policy.py
 
       - name: 执行股票分析
+        id: analysis
         env:
           # ==========================================
           # AI 配置
@@ -592,6 +594,22 @@ jobs:
             python main.py $FORCE_RUN_ARG
           fi
       
+      - name: 汇总分析与推送状态
+        if: always()
+        env:
+          ANALYSIS_STEP_OUTCOME: ${{ steps.analysis.outcome }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from scripts.check_analysis_schedule import summarize_analysis_log
+          text = '\n'.join(p.read_text(encoding='utf-8', errors='replace') for p in Path('logs').glob('stock_analysis_*.log'))
+          summary = summarize_analysis_log(text, os.environ['ANALYSIS_STEP_OUTCOME'])
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
+              stream.write(summary)
+          print(summary)
+          PY
+
       - name: 上传分析报告
         uses: actions/upload-artifact@v6
         if: always()

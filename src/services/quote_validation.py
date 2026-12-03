@@ -53,11 +53,16 @@ def assess_quote(quote, *, session_date, now, session_close=None, max_age_second
         issues.append("missing_provider_date")
     elif any(day != session_date for day in dates):
         issues.append("wrong_trading_session")
-    if require_timestamp and provider_dt is None:
+    daily_close = getattr(quote, "snapshot_kind", None) == "daily_close"
+    completed_daily = bool(daily_close and session_close is not None and session_close <= now
+                           and dates and all(day == session_date for day in dates))
+    if daily_close and require_timestamp and not completed_daily:
+        issues.append("incomplete_daily_session")
+    if require_timestamp and provider_dt is None and not completed_daily:
         issues.append("missing_provider_timestamp")
     # A completed session is reusable after hours only when the provider time
     # reaches the exchange close. An intraday snapshot from that day is not enough.
-    closed_snapshot = bool(
+    closed_snapshot = completed_daily or bool(
         provider_dt is not None and session_close is not None
         and dates and all(day == session_date for day in dates)
         and provider_dt >= session_close - timedelta(seconds=60)
@@ -71,8 +76,39 @@ def assess_quote(quote, *, session_date, now, session_close=None, max_age_second
         issues.append("invalid_ohlc")
     return {"status": "unverified", "issues": issues, "session_date": session_date,
             "quote_date": getattr(quote, "quote_date", None),
+            "snapshot_kind": getattr(quote, "snapshot_kind", None),
             "provider_timestamp": getattr(quote, "provider_timestamp", None),
             "closed_session_snapshot": closed_snapshot}
+
+
+def closed_daily_quote(stock_code, context, *, session_date):
+    """Use original daily-bar dates and source; do not invent a provider timestamp."""
+    from data_provider.realtime_types import UnifiedRealtimeQuote, RealtimeSource
+    if not isinstance(context, dict):
+        return None
+    today, previous = context.get("today"), context.get("yesterday")
+    if not isinstance(today, dict) or not isinstance(previous, dict):
+        return None
+    day = str(today.get("date") or context.get("date") or "")[:10]
+    previous_day = str(previous.get("date") or "")[:10]
+    if day != session_date or not previous_day or previous_day >= day:
+        return None
+    if today.get("data_source") != previous.get("data_source"):
+        return None
+    source = {"TushareFetcher": "tushare", "TencentFetcher": "tencent", "EfinanceFetcher": "eastmoney",
+              "YfinanceFetcher": "yfinance", "BaostockFetcher": "baostock",
+              "PytdxFetcher": "pytdx"}.get(today.get("data_source"))
+    if not source:
+        return None
+    price, pre_close = number(today.get("close")), number(previous.get("close"))
+    ohlc = [number(today.get(key)) for key in ("open", "high", "low")]
+    if price is None or price <= 0 or pre_close is None or pre_close <= 0 or any(v is None or v <= 0 for v in ohlc):
+        return None
+    return UnifiedRealtimeQuote(code=stock_code, name="", source=RealtimeSource.DAILY_CLOSE,
+        upstream_source=source, snapshot_kind="daily_close", quote_date=day,
+        price=price, pre_close=pre_close, change_pct=(price / pre_close - 1) * 100,
+        open_price=ohlc[0], high=ohlc[1], low=ohlc[2],
+        volume=number(today.get("volume")), amount=number(today.get("amount")))
 
 
 def compare_quotes(primary, secondary, primary_quality, secondary_quality):

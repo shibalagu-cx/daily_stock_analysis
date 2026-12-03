@@ -1311,6 +1311,8 @@ def run_full_analysis(
                     getattr(config, 'report_type', 'simple'),
                 )
                 parts.append(f"# 🚀 个股决策仪表盘\n\n{dashboard_content}")
+            if not results and isinstance(getattr(pipeline, "_last_run_failure_report", None), str):
+                parts.append(pipeline._last_run_failure_report)
             if parts:
                 combined_content = "\n\n---\n\n".join(parts)
                 if pipeline.notifier.is_available():

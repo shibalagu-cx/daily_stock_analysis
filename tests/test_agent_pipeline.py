@@ -1555,6 +1555,15 @@ class TestPipelineSkillRegistration(unittest.TestCase):
 class TestPipelineRouting(unittest.TestCase):
     """Test that analyze_stock routes to agent mode when config.agent_mode is True."""
 
+    def setUp(self):
+        # Routing/name tests do not exercise live RSS or social sentiment sources.
+        intel = patch("src.core.pipeline.StockAnalysisPipeline._load_persisted_intelligence_context", return_value="")
+        social = patch("src.core.pipeline.SocialSentimentService")
+        intel.start()
+        social.start().return_value.is_available = False
+        self.addCleanup(intel.stop)
+        self.addCleanup(social.stop)
+
     def test_agent_mode_routes_to_agent(self):
         """When agent_mode=True, analyze_stock should call _analyze_with_agent."""
         with patch('src.core.pipeline.get_config') as mock_config, \
@@ -1691,6 +1700,15 @@ class TestPipelineRouting(unittest.TestCase):
 
 class TestAnalyzeWithAgentStockName(unittest.TestCase):
     """Test stock-name handling in _analyze_with_agent."""
+
+    def setUp(self):
+        # Routing/name tests do not exercise live RSS or social sentiment sources.
+        intel = patch("src.core.pipeline.StockAnalysisPipeline._load_persisted_intelligence_context", return_value="")
+        social = patch("src.core.pipeline.SocialSentimentService")
+        intel.start()
+        social.start().return_value.is_available = False
+        self.addCleanup(intel.stop)
+        self.addCleanup(social.stop)
 
     def test_analyze_with_agent_keeps_high_score_hold_action_consistent_across_outputs(self):
         """A high-score hold may align to buy, and every public output must use that action."""

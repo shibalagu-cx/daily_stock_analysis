@@ -736,6 +736,7 @@ class PipelineBatchFailureIsolationTestCase(unittest.TestCase):
 
     def test_v2_run_filters_unsupported_before_prefetch(self) -> None:
         pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        pipeline.notifier = MagicMock()
         pipeline.config = MagicMock()
         pipeline.config.refresh_stock_list = MagicMock()
         pipeline.config.stock_list = []

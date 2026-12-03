@@ -348,14 +348,19 @@ def format_report_evidence(result, language="zh") -> str:
     lines = []
     quality = dashboard.get("quote_validation")
     if isinstance(quality, dict) and quality.get("session_date"):
-        label = "Quote session / feed" if english else "行情交易日 / 数据源"
+        label = "Expected session / feed" if english else "期望交易日 / 数据源"
         lines.append(f"📅 {label}: {quality['session_date']} / {quality.get('source') or 'N/A'}")
+        lines.append(f"{'Provider date / time' if english else '上游实际日期 / 时间'}: {quality.get('quote_date') or 'N/A'} / {quality.get('provider_timestamp') or 'N/A'}")
+        if quality.get("snapshot_kind") == "daily_close":
+            lines.append("Snapshot: completed daily bar; no realtime timestamp inferred." if english else "快照类型：已完成日线；不推定实时行情时间戳。")
         if quality.get("status") != "verified":
             reasons = {
                 "missing_provider_date": "上游行情日期缺失", "missing_provider_timestamp": "上游行情时间缺失",
                 "wrong_trading_session": "行情交易日不匹配", "stale_quote": "行情尚未更新至有效时点",
                 "backup_source_disagreement": "备用来源行情不一致", "calendar_unverified": "交易日历未确认",
                 "no_verified_independent_backup": "备用来源未完成交叉验证",
+                "invalid_ohlc": "开高低价格不完整或与现价不一致",
+                "incomplete_daily_session": "日线交易尚未完成",
             }
             message = ("; ".join(quality.get("issues") or ["unverified"]) if english else
                        "；".join(dict.fromkeys(reasons.get(issue, "行情信息不完整") for issue in quality.get("issues", []))))
@@ -392,6 +397,24 @@ def format_report_evidence(result, language="zh") -> str:
     if references:
         lines.extend(["", "🔗 " + ("Retrieved sources" if english else "检索来源"), *references])
     return "\n".join(lines)
+
+
+def format_analysis_failures(results, language="zh", *, failures=None):
+    """Report incomplete targets separately; never turn them into scored results."""
+    records = list(failures or [])
+    for result in results:
+        dashboard = getattr(result, "dashboard", None)
+        if isinstance(dashboard, dict) and isinstance(dashboard.get("batch_failures"), list):
+            records.extend(dashboard["batch_failures"])
+    seen, lines = set(), []
+    for item in records:
+        if not isinstance(item, dict) or not item.get("code") or item["code"] in seen:
+            continue
+        seen.add(item["code"])
+        code = re.sub(r"[^A-Za-z0-9.^_-]", "", str(item["code"]))
+        reason = ("Analysis timed out" if language == "en" else "分析超时") if item.get("reason") == "timeout" else ("Analysis unavailable" if language == "en" else "分析未完成")
+        lines.append(f"- ❌ {code}: {reason}")
+    return ("### " + ("Incomplete targets" if language == "en" else "未完成分析的股票") + f" ({len(lines)})\n" + "\n".join(lines)) if lines else ""
 
 
 def strip_markdown_reference_definitions(markdown_text: str) -> str:

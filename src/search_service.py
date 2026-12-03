@@ -3558,6 +3558,9 @@ class SearchService:
         response: SearchResponse,
         *,
         log_scope: str,
+        stock_code: str = "",
+        stock_name: str = "",
+        dimension: str = "",
     ) -> SearchResponse:
         """Drop obvious non-news pages and zero-relevance fillers from ranked results."""
         if not response.success or not response.results:
@@ -3569,6 +3572,19 @@ class SearchService:
         dropped_zero_relevance = 0
 
         for item in response.results:
+            if dimension:
+                title = item.title or ""
+                garbled = "\ufffd" in title or (not re.search(r"[\u4e00-\u9fff]", title) and len(re.findall(r"[\u0100-\u052f]", title)) >= 3)
+                secondary_ai = bool(re.search(r"AI\s*分析.*目标价|AI\s+analysis.*target", title, re.I))
+                old_year = re.search(r"(?<!\d)(20\d{2})(?!\d)", title)
+                old_undated = not item.published_date and old_year and int(old_year.group(1)) < (datetime.now().date() - timedelta(days=cls.ANALYTICAL_INTEL_LOOKBACK_DAYS)).year
+                foreign_codes = set(re.findall(r"(?<!\d)(?:00|30|60|68|83|87)\d{4}(?!\d)", title)) - {stock_code}
+                company_dimension = dimension in {"latest_news", "announcements", "risk_check"} and not cls.is_index_or_etf(stock_code, stock_name)
+                direct = item.relevance_category == cls._DIRECT_NEWS_CATEGORY and (item.relevance_score or 0) > 0
+                names_company = bool(stock_code and stock_code in title or stock_name and stock_name in title)
+                if garbled or secondary_ai or old_undated or (company_dimension and (not direct or (foreign_codes and not names_company))):
+                    dropped_low_quality += 1
+                    continue
             is_official_source = cls._is_trusted_official_news_source(item)
             if (
                 not is_official_source
@@ -4901,6 +4917,7 @@ class SearchService:
             filtered_response = self._filter_ranked_news_for_context(
                 filtered_response,
                 log_scope=f"{stock_code}:{provider.name}:{dim['name']}:admission",
+                stock_code=stock_code, stock_name=stock_name, dimension=dim['name'],
             )
             filtered_response = self._deduplicate_news_response(
                 filtered_response,

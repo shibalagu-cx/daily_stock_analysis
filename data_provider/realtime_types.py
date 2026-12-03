@@ -142,6 +142,7 @@ def quote_source_identity(quote) -> str:
 
 
 class RealtimeSource(Enum):
+    DAILY_CLOSE = "daily_close"     # A completed daily bar, never a realtime timestamp.
     """实时行情数据源"""
     EFINANCE = "efinance"           # 东方财富（efinance库）
     AKSHARE_EM = "akshare_em"       # 东方财富（akshare库）
@@ -184,6 +185,7 @@ class UnifiedRealtimeQuote:
     data_quality: Optional[str] = None           # ok/partial/unavailable
     quality_verification: Optional[Dict[str, Any]] = None
     upstream_source: Optional[str] = None        # Underlying feed, distinct from wrapper identity
+    snapshot_kind: Optional[str] = None
     missing_fields: Optional[list[str]] = None   # provider 缺失的关键字段
     
     # === 核心价格数据（几乎所有源都有）===
@@ -225,7 +227,7 @@ class UnifiedRealtimeQuote:
         # 只添加非 None 的字段
         optional_fields = [
             'fetched_at', 'provider_timestamp', 'quote_date', 'is_stale', 'stale_seconds',
-            'fallback_from', 'market', 'currency', 'data_quality', 'missing_fields', 'quality_verification', 'upstream_source',
+            'fallback_from', 'market', 'currency', 'data_quality', 'missing_fields', 'quality_verification', 'upstream_source', 'snapshot_kind',
             'price', 'change_pct', 'change_amount', 'volume', 'amount',
             'volume_ratio', 'turnover_rate', 'amplitude',
             'open_price', 'high', 'low', 'pre_close',

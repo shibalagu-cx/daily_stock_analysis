@@ -72,6 +72,24 @@ Tushare 官方文档列明 [财务指标](https://tushare.pro/document/2?doc_id=
 
 ## Offline verification / English configuration notes
 
+### 盘前边界与运行诊断
+
+盘前和非交易日优先从已保存的最新两根完整日线构造收盘快照，严格检查日期、OHLC、昨收及实际来源；不把交易所收盘时刻冒充提供者时间戳。当前日集合竞价作为另一份观察保留，不混入前一交易日指标。日线快照仍须经过独立来源验证，无法确认时继续中性降级。AkShare 日线底层来源不明确时不凭包装器名称认定独立。报告分别列出期望交易日与上游实际日期/时间。
+
+指数的无效零点价格改为缺失；全零市场宽度、未形成的成交额、领涨领跌重复且全平的占位榜不作为市场事实。未验证大盘生成确定性的数据显示说明，不使用模型生成的仓位、评分理由或交易计划。正常已验证行情继续使用原有模型路径。盘前使用开盘观察口径，报告时间使用市场时区，中文个股通知使用北京时间。
+
+批量任务返回值仍只包含成功分析，失败股票以独立失败清单展示，不记为观望、无评分、不进入回测。全部失败时也保存失败说明；如开启通知则发送失败清单。消息长度预算与分段规则保持不变。Tushare 的频率超限按限流处理，不再进入长期权限熔断；明确无访问权限仍按权限不足降级。
+
+公司新闻维度拒绝无直接公司关联的填充消息、其他代码的负面标题、乱码、AI 目标价二次稿及标题明确指向旧年份的无日期研报；不补造发布日期。检索材料不足会明确保留为空。
+
+GitHub 定时只运行默认分支，手动选择优化分支不会更新 main 的定时任务。运行标题保留实际触发 cron，漏跑检查不会把延迟的盘后任务计作盘前任务。运行摘要记录事件、cron、分支、提交、新闻策略、成功/未完成数量及企业微信 API 接受段数；接口接受不等于客户端确认收到。
+
+新增只读 `Analysis schedule diagnostics` 工作流在北京时间工作日 10:07、20:07 检查当日计划时段的运行记录，可手动运行。只使用 GitHub 自动生成的 `github.token`（Actions/Contents 只读），无需业务 Secrets，不调用股票接口、不自动补发。缺失、失败或超过等待窗口仍在运行时，以失败的检查结果提示维护者。该检查自身也依赖 GitHub 调度，不承诺准点或保证不漏跑；需要严格准点时应另行配置外部调度。合并前该新工作流的定时与手动入口均尚未在默认分支生效。
+
+Completed daily bars retain their real dates and sources without fabricated provider timestamps. Current-day auction observations remain separate. Independent cross-checks still gate confidence. Invalid zero index prices and empty/placeholder breadth and rankings remain unavailable. Unverified market reports use deterministic observations with no model allocation; verified quotes retain the model path. Incomplete stocks appear separately without scores or backtest records. Rate-limit errors no longer cause permission quarantine. Company evidence rejects unrelated negative headlines, garbled text, secondary AI target-price pages and explicitly old undated research. Clocks and pre-market language follow the market session.
+
+The read-only schedule diagnostic checks weekday expected runs at 10:07 and 20:07 Beijing time, using only the ephemeral GitHub Actions token. It never dispatches analysis or business notifications, needs no business Secrets, and itself depends on GitHub scheduling. Run summaries distinguish scheduled/manual branches, partial results and API acceptance. A successful request does not prove client receipt; neither this check nor GitHub cron guarantees punctual delivery. New schedules take effect only after review and merge into the default branch.
+
 The configuration table above uses the exact environment keys for local, Docker and Actions deployments. Scheduled news retrieval is resolved from the event's cron identity: Monday pre-market uses 3 days / `short`, Tuesday–Friday pre-market uses 1 day / `ultra_short`, and post-market uses 3 days / `short`. Manual dispatch honors Variables. Existing Secrets and model routes are preserved.
 
 Financial stages default to 20 seconds, fetches to 10 seconds, and one retry after failure. Financial core data survives optional endpoint timeouts. Tushare permission evidence is endpoint-specific and only available when the configured cloud runtime performs requests. Missing financial values remain unavailable; they are never fabricated or substituted with zero. Quote verification requires provider-side session evidence plus a bounded backup comparison. Unverified quotes produce low-confidence, neutral results without position sizing.

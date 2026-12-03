@@ -480,8 +480,11 @@ class MarketReviewLocalizationTestCase(unittest.TestCase):
             )
 
         notice = "重要市场行情尚未交叉验证；仅作中性观察，暂不提供具体仓位建议。"
-        self.assertIn(f"# 日股大盘复盘\n\n{notice}\n\nJP body", result)
-        self.assertIn(f"# 韩股大盘复盘\n\n{notice}\n\nKR body", result)
+        self.assertIn("# 日股大盘复盘", result)
+        self.assertIn(notice, result)
+        self.assertNotIn("JP body", result)
+        self.assertIn("# 韩股大盘复盘", result)
+        self.assertNotIn("KR body", result)
         self.assertEqual(persist_history.call_args.kwargs["market_light_snapshots"], {})
         payload = persist_history.call_args.kwargs["market_review_payload"]
         self.assertNotIn("market_light", payload["markets"]["jp"])

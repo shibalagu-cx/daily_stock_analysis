@@ -31,6 +31,16 @@ def main():
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
         stream.write(f"mode={mode}\ndays={days}\nprofile={profile}\n")
     print(f"News policy: mode={mode} days={days} profile={profile}")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as stream:
+            stream.write("## Analysis trigger\n\n")
+            for key, value in (("event", os.environ["GITHUB_EVENT_NAME"]), ("schedule", event.get("schedule") or "manual"),
+                               ("branch", os.environ.get("GITHUB_REF_NAME", "unknown")), ("commit", os.environ.get("GITHUB_SHA", "unknown")),
+                               ("news mode", mode), ("news days", days), ("news profile", profile)):
+                stream.write(f"- {key}: `{value}`\n")
+            if os.environ["GITHUB_EVENT_NAME"] != "schedule":
+                stream.write("\nManual branch selection does not change the default branch used by schedules.\n")
 
 
 if __name__ == "__main__":

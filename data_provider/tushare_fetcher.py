@@ -105,6 +105,8 @@ TUSHARE_PERMISSION_COOLDOWN_SECONDS = 6 * 3600
 # because Tushare's rate-limit message ("抱歉，您每分钟最多访问该接口80次，权限的具体详情访问...")
 # also contains the substring "权限".
 _RATE_LIMIT_PATTERNS = (
+    "频率超限",
+    "频次超限",
     "每分钟最多访问",
     "每天最多访问",
     "每小时最多访问",

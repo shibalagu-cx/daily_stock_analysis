@@ -106,3 +106,7 @@
 {% if show_llm_model and models_used %}
 *{{ labels.analysis_model_label }}: {{ models_used|join(', ') }}*
 {% endif %}
+
+{% if failure_report %}
+{{ failure_report }}
+{% endif %}

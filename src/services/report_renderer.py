@@ -116,7 +116,8 @@ def _resolve_templates_dir() -> Path:
 
 
 from src.services.empty_news import empty_news_disclosure
-from src.formatters import format_report_evidence
+from src.formatters import format_report_evidence, format_analysis_failures
+from src.core.trading_calendar import get_market_now
 
 
 def render(
@@ -148,7 +149,7 @@ def render(
         return None
 
     if report_date is None:
-        report_date = datetime.now().strftime("%Y-%m-%d")
+        report_date = get_market_now('cn').strftime("%Y-%m-%d")
 
     if not isinstance(platform, str) or not _VALID_PLATFORM_RE.fullmatch(platform):
         logger.debug("Invalid report template platform: %r", platform)
@@ -222,7 +223,7 @@ def render(
                 models_used.append(model)
         models_used = list(dict.fromkeys(models_used))
 
-    report_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    report_timestamp = get_market_now('cn').strftime("%Y-%m-%d %H:%M:%S")
 
     def failed_checks(checklist: List[str]) -> List[str]:
         return [c for c in (checklist or []) if c.startswith("❌") or c.startswith("⚠️")]
@@ -249,6 +250,7 @@ def render(
     context: Dict[str, Any] = {
         "report_date": report_date,
         "report_timestamp": report_timestamp,
+        "failure_report": format_analysis_failures(results, report_language),
         "results": sorted_results,
         "enriched": sorted_enriched,  # Sorted by sentiment_score desc
         "summary_only": summary_only,

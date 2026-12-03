@@ -264,6 +264,7 @@ class _DaemonThreadStockExecutor:
         token.cancel()
         with self._condition:
             if not future.done():
+                future.analysis_failure_reason = "timeout"
                 future.set_result(None)
             self._condition.notify_all()
 
@@ -750,6 +751,12 @@ class StockAnalysisPipeline:
             if _is_current_stock_cancelled():
                 return None
             try:
+                selected_quote = self.fetcher_manager.select_closed_session_quote(
+                    code, realtime_quote, self.db.get_analysis_context(code), current_time=current_time,
+                )
+                from data_provider.realtime_types import UnifiedRealtimeQuote
+                if selected_quote is None or isinstance(selected_quote, UnifiedRealtimeQuote):
+                    realtime_quote = selected_quote
                 self.fetcher_manager.validate_quote_data(code, realtime_quote)
             except Exception as exc:
                 logger.warning("Quote validation unavailable for %s: %s", code, type(exc).__name__)
@@ -4032,6 +4039,7 @@ class StockAnalysisPipeline:
             )
         
         results: List[AnalysisResult] = []
+        self._last_run_failures = []
 
         # 使用线程池并发处理，并为单只股票卡死提供有界超时隔离
         # 注意：max_workers 设置较低（默认3）以避免触发反爬
@@ -4090,6 +4098,8 @@ class StockAnalysisPipeline:
                     code = future_to_code[future]
                     try:
                         result = future.result()
+                        if not dry_run and (not result or not result.success):
+                            self._last_run_failures.append({"code": code, "reason": getattr(future, "analysis_failure_reason", "unavailable")})
                         if result and result.success:
                             results.append(result)
                             if single_stock_notify and send_notification and not dry_run:
@@ -4111,9 +4121,30 @@ class StockAnalysisPipeline:
 
                     except Exception as e:
                         logger.error(f"[{code}] Task execution failed: {e}")
+                        if not dry_run:
+                            self._last_run_failures.append({"code": code, "reason": "unavailable"})
 
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
+
+        if not dry_run:
+            known = {r.code for r in results} | {r["code"] for r in self._last_run_failures}
+            self._last_run_failures.extend({"code": code, "reason": "timeout"} for code in stock_codes if code not in known)
+            if results and self._last_run_failures:
+                if not isinstance(getattr(results[0], "dashboard", None), dict):
+                    results[0].dashboard = {}
+                results[0].dashboard["batch_failures"] = list(self._last_run_failures)
+            from src.formatters import format_analysis_failures
+            self._last_run_failure_report = format_analysis_failures([], getattr(self.config, "report_language", "zh"), failures=self._last_run_failures)
+            try:
+                if not results and self._last_run_failure_report:
+                    self.notifier.save_report_to_file(self._last_run_failure_report)
+                    if send_notification and not merge_notification and self.notifier.is_available():
+                        self.notifier.send(self._last_run_failure_report, route_type="report")
+                elif single_stock_notify and send_notification and self._last_run_failure_report and self.notifier.is_available():
+                    self.notifier.send(self._last_run_failure_report, route_type="report")
+            except Exception as exc:
+                logger.warning("Incomplete-target report unavailable: %s", type(exc).__name__)
 
         # 统计
         elapsed_time = time.time() - start_time
