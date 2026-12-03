@@ -50,7 +50,7 @@ from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS,
 from .realtime_types import (
     UnifiedRealtimeQuote, ChipDistribution, RealtimeSource,
     get_realtime_circuit_breaker, get_chip_circuit_breaker,
-    safe_float, safe_int  # 使用统一的类型转换函数
+    safe_float, safe_int, provider_session_metadata  # 使用统一的类型转换函数
 )
 from .us_index_mapping import is_us_index_code, is_us_stock_code
 
@@ -1371,6 +1371,10 @@ class AkshareFetcher(BaseFetcher):
                 code=stock_code,
                 name=fields[0],
                 source=RealtimeSource.AKSHARE_SINA,
+                **provider_session_metadata(
+                    date_value=fields[30] if len(fields) > 30 else None,
+                    time_value=fields[31] if len(fields) > 31 else None,
+                ),
                 price=price,
                 change_pct=change_pct,
                 change_amount=change_amount,
@@ -1517,6 +1521,7 @@ class AkshareFetcher(BaseFetcher):
                 code=stock_code,
                 name=fields[1] if len(fields) > 1 else "",
                 source=RealtimeSource.TENCENT,
+                **provider_session_metadata(timestamp_value=fields[30]),
                 price=safe_float(fields[3]),
                 change_pct=safe_float(fields[32]),
                 change_amount=safe_float(fields[31]) if len(fields) > 31 else None,
@@ -2021,28 +2026,30 @@ class AkshareFetcher(BaseFetcher):
 
                     if not row.empty:
                         row = row.iloc[0]
-                        current = safe_float(row.get('最新价', 0))
-                        prev_close = safe_float(row.get('昨收', 0))
-                        high = safe_float(row.get('最高', 0))
-                        low = safe_float(row.get('最低', 0))
+                        current = safe_float(row.get('最新价'))
+                        prev_close = safe_float(row.get('昨收'))
+                        high = safe_float(row.get('最高'))
+                        low = safe_float(row.get('最低'))
 
                         # 计算振幅
-                        amplitude = 0.0
-                        if prev_close > 0:
+                        amplitude = None
+                        if prev_close is not None and prev_close > 0 and high is not None and low is not None:
                             amplitude = (high - low) / prev_close * 100
 
                         results.append({
                             'code': code,
                             'name': name,
+                            'source': 'sina',
+                            **provider_session_metadata(date_value=row.get('日期'), time_value=row.get('时间'), timestamp_value=row.get('更新时间')),
                             'current': current,
-                            'change': safe_float(row.get('涨跌额', 0)),
-                            'change_pct': safe_float(row.get('涨跌幅', 0)),
-                            'open': safe_float(row.get('今开', 0)),
+                            'change': safe_float(row.get('涨跌额')),
+                            'change_pct': safe_float(row.get('涨跌幅')),
+                            'open': safe_float(row.get('今开')),
                             'high': high,
                             'low': low,
                             'prev_close': prev_close,
-                            'volume': safe_float(row.get('成交量', 0)),
-                            'amount': safe_float(row.get('成交额', 0)),
+                            'volume': safe_float(row.get('成交量')),
+                            'amount': safe_float(row.get('成交额')),
                             'amplitude': amplitude,
                         })
             return results

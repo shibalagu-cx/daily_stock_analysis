@@ -25,7 +25,6 @@ from typing import List, Dict, Any, Optional, Tuple
 from itertools import cycle
 from urllib.parse import parse_qsl, unquote, urlparse
 import requests
-from newspaper import Article, Config
 from tenacity import (
     retry,
     stop_after_attempt,
@@ -48,6 +47,8 @@ from src.data.stock_mapping import (
 from src.services.run_diagnostics import record_provider_run, record_provider_run_started
 
 logger = logging.getLogger(__name__)
+INTEL_REPORT_RESULTS_PER_DIMENSION = 4
+INTEL_REPORT_DIMENSIONS = ("latest_news", "announcements", "market_analysis", "risk_check", "earnings", "industry")
 
 _SEARCH_TIMEOUT_PROCESS_START_METHOD = "spawn"
 _SEARCH_TIMEOUT_PROCESS_JOIN_GRACE_SECONDS = 1.0
@@ -208,6 +209,9 @@ def fetch_url_content(url: str, timeout: int = 5) -> str:
     获取 URL 网页正文内容 (使用 newspaper3k)
     """
     try:
+        # Search API results remain usable when optional article extraction is unavailable.
+        from newspaper import Article, Config
+
         # 配置 newspaper3k
         config = Config()
         config.browser_user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
@@ -257,7 +261,7 @@ class SearchResult:
         if self.relevance_reasons:
             relevance_parts.append(f"依据: {'；'.join(self.relevance_reasons[:3])}")
         relevance_str = f"\n关联度: {'; '.join(relevance_parts)}" if relevance_parts else ""
-        return f"【{self.source}】{self.title}{date_str}\n{self.snippet}{relevance_str}"
+        return f"【{self.source}】{self.title}{date_str}\n{self.snippet}{relevance_str}\n{self.url}"
 
 
 @dataclass 
@@ -287,6 +291,39 @@ class SearchResponse:
             lines.append(f"\n{i}. {result.to_text()}")
         
         return "\n".join(lines)
+
+
+def collect_news_sources(intel_results: Dict[str, SearchResponse], *,
+                         max_results_per_dimension=INTEL_REPORT_RESULTS_PER_DIMENSION) -> List[Dict[str, Any]]:
+    """Copy source metadata from retrieved evidence, never from generated prose."""
+    sources, seen = [], set()
+    for dimension, response in intel_results.items():
+        if dimension not in INTEL_REPORT_DIMENSIONS:
+            continue
+        if not response or not response.success or not isinstance(response.results, (list, tuple)):
+            continue
+        items = response.results if max_results_per_dimension is None else response.results[:max_results_per_dimension]
+        for item in items:
+            url = getattr(item, "url", None)
+            if not isinstance(url, str) or any(ord(char) < 32 for char in url):
+                continue
+            try:
+                parsed = urlparse(url)
+                if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
+                    continue
+                query = tuple(sorted((k, v) for k, v in parse_qsl(parsed.query)
+                                     if not k.lower().startswith("utm_") and k.lower() not in {"spm", "from"}))
+                key = (parsed.netloc.lower(), parsed.path.rstrip("/"), query)
+            except ValueError:
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            sources.append({"title": getattr(item, "title", ""), "url": url,
+                            "source": getattr(item, "source", ""),
+                            "published_date": getattr(item, "published_date", None),
+                            "dimension": dimension})
+    return sources
 
 
 class BaseSearchProvider(ABC):
@@ -3521,6 +3558,9 @@ class SearchService:
         response: SearchResponse,
         *,
         log_scope: str,
+        stock_code: str = "",
+        stock_name: str = "",
+        dimension: str = "",
     ) -> SearchResponse:
         """Drop obvious non-news pages and zero-relevance fillers from ranked results."""
         if not response.success or not response.results:
@@ -3532,6 +3572,33 @@ class SearchService:
         dropped_zero_relevance = 0
 
         for item in response.results:
+            if dimension:
+                title = item.title or ""
+                garbled = "\ufffd" in title or (not re.search(r"[\u4e00-\u9fff]", title) and len(re.findall(r"[\u0100-\u052f]", title)) >= 3)
+                secondary_ai = bool(re.search(r"AI\s*分析.*目标价|AI\s+analysis.*target", title, re.I))
+                old_year = re.search(r"(?<!\d)(20\d{2})(?!\d)", title)
+                old_undated = not item.published_date and old_year and int(old_year.group(1)) < (datetime.now().date() - timedelta(days=cls.ANALYTICAL_INTEL_LOOKBACK_DAYS)).year
+                # Research archives often encode YYMMDD between separators.
+                # This is rejection evidence only, never a publication date.
+                if not item.published_date:
+                    for compact in re.findall(r"[-_—/](\d{8}|\d{6})(?=[-_—/]|$)", title):
+                        if compact == stock_code:
+                            continue
+                        try:
+                            day = datetime.strptime(compact, "%Y%m%d" if len(compact) == 8 else "%y%m%d").date()
+                            old_undated = old_undated or day < datetime.now().date() - timedelta(days=cls.ANALYTICAL_INTEL_LOOKBACK_DAYS)
+                        except ValueError:
+                            pass
+                market_noise = dimension == "market_news" and bool(re.search(
+                    r"最简单的办法|叩富问财|新股民关心.*老股民|彻底不装了|狂抛|股池|稳赚|翻倍秘诀|大涨是假象|下午.*变脸|how to (?:buy|read|trade) stocks|stock market for beginners",
+                    title + " " + (item.source or ""), re.I))
+                foreign_codes = set(re.findall(r"(?<!\d)(?:00|30|60|68|83|87)\d{4}(?!\d)", title)) - {stock_code}
+                company_dimension = dimension in {"latest_news", "announcements", "risk_check"} and not cls.is_index_or_etf(stock_code, stock_name)
+                direct = item.relevance_category == cls._DIRECT_NEWS_CATEGORY and (item.relevance_score or 0) > 0
+                names_company = bool(stock_code and stock_code in title or stock_name and stock_name in title)
+                if garbled or secondary_ai or old_undated or market_noise or (company_dimension and (not direct or (foreign_codes and not names_company))):
+                    dropped_low_quality += 1
+                    continue
             is_official_source = cls._is_trusted_official_news_source(item)
             if (
                 not is_official_source
@@ -3874,6 +3941,20 @@ class SearchService:
                     del editions[previous_date]
                     editions[current_date] = previous_index
 
+        # A URL with tracking parameters/fragment still identifies one article.
+        unique = []
+        seen_urls = set()
+        for item in selected:
+            parsed = urlparse(item.url or "")
+            query = tuple(sorted((k, v) for k, v in parse_qsl(parsed.query)
+                                 if not k.lower().startswith("utm_") and k.lower() not in {"spm", "from"}))
+            url_key = (parsed.netloc.lower(), parsed.path.rstrip("/"), query)
+            if parsed.netloc:
+                if url_key in seen_urls:
+                    continue
+                seen_urls.add(url_key)
+            unique.append(item)
+        selected = unique
         limited = selected[:max_results]
         if len(limited) == len(response.results):
             return response
@@ -4416,6 +4497,8 @@ class SearchService:
                     admitted_response = self._filter_ranked_news_for_context(
                         ranked_response,
                         log_scope=f"{stock_code}:{provider.name}:stock_news",
+                        stock_code=stock_code, stock_name=stock_name,
+                        dimension="market_news" if stock_code == "market" else "",
                     )
                     admitted_response = self._deduplicate_news_response(
                         admitted_response,
@@ -4850,6 +4933,7 @@ class SearchService:
             filtered_response = self._filter_ranked_news_for_context(
                 filtered_response,
                 log_scope=f"{stock_code}:{provider.name}:{dim['name']}:admission",
+                stock_code=stock_code, stock_name=stock_name, dimension=dim['name'],
             )
             filtered_response = self._deduplicate_news_response(
                 filtered_response,
@@ -4891,7 +4975,7 @@ class SearchService:
         lines = [f"【{stock_name} 情报搜索结果】"]
         
         # 维度展示顺序
-        display_order = ['latest_news', 'announcements', 'market_analysis', 'risk_check', 'earnings', 'industry']
+        display_order = INTEL_REPORT_DIMENSIONS
 
         dim_labels = {
             'latest_news': '📰 最新消息',
@@ -4914,7 +4998,7 @@ class SearchService:
             lines.append(f"\n{dim_desc} (来源: {resp.provider}):")
             if resp.success and resp.results:
                 # 增加显示条数
-                for i, r in enumerate(resp.results[:4], 1):
+                for i, r in enumerate(resp.results[:INTEL_REPORT_RESULTS_PER_DIMENSION], 1):
                     if r.published_date:
                         pub_date = SearchService._normalize_news_publish_date(r.published_date)
                         if pub_date is not None:
@@ -4933,6 +5017,7 @@ class SearchService:
                     else:
                         date_str = " [日期未知·勿作短期催化]"
                     lines.append(f"  {i}. {r.title}{date_str}")
+                    lines.append(f"     原始来源: {r.source} | 原文链接: {r.url}")
                     # 如果摘要太短，可能信息量不足
                     snippet = r.snippet[:150] if len(r.snippet) > 20 else r.snippet
                     lines.append(f"     {snippet}...")

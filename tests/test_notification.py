@@ -2751,7 +2751,7 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
         service = NotificationService()
         self.assertIn(NotificationChannel.WECHAT, service.get_available_channels())
 
-        ok = service.send("A" * 6000)
+        ok = service.send("完整的长报告语句。" * 200)
 
         self.assertTrue(ok)
         self.assertAlmostEqual(mock_post.call_count, 4, delta=1)

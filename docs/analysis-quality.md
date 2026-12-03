@@ -1,0 +1,131 @@
+# 盘前盘后检索、数据质量与企业微信完整报告
+
+## GitHub Actions Variables
+
+在 Settings → Secrets and variables → Actions → Variables 配置非敏感参数。现有模型、博查、Tavily、Tushare 和企业微信凭据继续使用 Secrets；无需迁移或展示任何密钥。
+
+| Variable | 默认值 | 行为 |
+| --- | --- | --- |
+| `NEWS_MAX_AGE_DAYS` | `3` | 手动运行的最大新闻天数 |
+| `NEWS_STRATEGY_PROFILE` | `short` | 手动运行策略：`ultra_short` / `short` / `medium` / `long` |
+| `ENABLE_FUNDAMENTAL_PIPELINE` | `true` | 启用基本面聚合 |
+| `FUNDAMENTAL_STAGE_TIMEOUT_SECONDS` | `20` | 每只股票的基本面总预算（秒） |
+| `FUNDAMENTAL_FETCH_TIMEOUT_SECONDS` | `10` | 单次获取及其重试共享预算，上限不超过剩余阶段预算 |
+| `FUNDAMENTAL_RETRY_MAX` | `1` | 初次失败后最多重试一次；超时请求仍在运行时由熔断隔离，不并发重试 |
+| `ENABLE_CHIP_DISTRIBUTION` | Actions `false`，本地 `true` | 云端接口不稳定，默认关闭；启用后异常、超时自动降级 |
+| `ENABLE_REALTIME_TECHNICAL_INDICATORS` | `true` | 校验提供者交易日期、时间戳后更新实时技术指标 |
+| `WECHAT_MAX_BYTES` | `4000` | 含分页标记的 UTF-8 消息预算；Markdown 硬上限 4096 字节 |
+| `REPORT_SUMMARY_ONLY` | `false` | 显式选择摘要；关闭时保留完整报告字段 |
+
+Variables 优先于兼容的同名 Secrets。新闻变量经独立解析步骤传入分析步骤，其他上述变量直接映射；已有筹码开关映射不重复。
+
+## 定时与手动模式
+
+| 触发 cron（UTC） | 北京时间 | 新闻窗口 | 策略 |
+| --- | --- | --- | --- |
+| `37 0 * * 1` | 周一 08:37 | 3 天 | `short` |
+| `37 0 * * 2-5` | 周二至周五 08:37 | 1 天 | `ultra_short` |
+| `17 10 * * 1-5` | 周一至周五 18:17 | 3 天 | `short` |
+| `workflow_dispatch` | 手动 | Variables，默认 3 天 | Variables，默认 `short` |
+
+按事件中的 **cron 身份** 判断检索策略；任务延迟至盘中、盘后甚至跨天，也不会改变该次检索策略。修改 cron 时须同步 `scripts/resolve_news_policy.py` 和测试；未知定时表达式会明确报错，避免默默选错模式。交易日检查、强制运行及 full / market-only / stocks-only 模式继续保留。实际新闻窗口沿用 `min(策略窗口, NEWS_MAX_AGE_DAYS)`。
+
+新闻沿用原有时效和相关性过滤；同标题副本按日期、官方来源及相关性择优，另按文章 URL（忽略追踪参数、片段）去重。来源、发布日期和原文链接进入新闻上下文。原日期不可确定的新闻仍沿用已有未知日期策略，不能据检索时间伪造发布日期。
+
+## 基本面及权限证据
+
+优先使用现有 AkShare 适配器取得最新已报告期的营业收入、归母净利润、扣非净利润、经营现金流、ROE 和资产负债率；PE / PB 复用已取得的行情估值。财报金额按明确指标名匹配，避免把同比比例或每股数据当作总额。
+
+财务核心先保存，再获取业绩预告、分红及股东披露。可选接口超时不丢弃财务核心。AkShare 缺项时，复用已配置的 TushareFetcher：`income`、`cashflow`、`fina_indicator` 逐接口降级，保留每字段来源、报告期、缺失原因和接口权限状态。补齐只接受同一报告期，拒绝未来公告和未来报告期。未知报告期的数据不能与另一来源拼成同一份财报。
+
+Tushare 官方文档列明 [财务指标](https://tushare.pro/document/2?doc_id=79) 和 [现金流量表](https://tushare.pro/document/2?doc_id=44) 至少需要 2000 积分。**Token 存在不代表有接口权限**。云端日志 `Financial fallback ... endpoint=... permission=...` 和基本面上下文 `tushare_permissions` 记录实际调用结果：`accessible`、`permission_denied`、`failed`、`not_configured`、`not_checked_budget_exhausted`。`accessible` 表示该请求未返回权限错误，数据仍可能为空；超时或网络失败不能解释为权限不足。现有拒绝权限缓存继续生效。
+
+本地开发和离线测试不读取真实 Token，不执行真实权限探测；实际账户权限应以云端运行证据为准。缺失财务值保持 `None` / `N/A`，禁止 AI 补写或将其当成 0；真实 0 和负利润保留。日志使用英文且不输出凭据。
+
+## 行情质量及降级
+
+检查提供者交易日、日期和时间戳一致性、未来时间、非有限数、异常涨跌幅、价格与昨收推算涨幅、OHLC 范围，以及备用来源价格和涨幅一致性。两来源价格差不超过 1%、涨幅差不超过 0.3 个百分点才可能通过；A 股大于 35% 的变动按异常保留不确定性，上市初期等特殊情形也不会自动变成高置信度。
+
+备用行情检查最多等待 2 秒；筹码每个接口最多等待 3 秒，总预算 5 秒，并复用超时工作线程隔离。无有效来源即继续分析并注明数据不足。指标计算拒绝未知日期、旧交易日、未来日线及乱序数据；缺少成交量、金额或涨幅不补 0。
+
+关键行情未验证时，个股输出低置信度、50 分中性观察及观望建议，移除具体仓位和狙击点位。指数数据同样附带验证状态；市场评分未验证时保持 50 分中性并清除结构化具体仓位。缺少提供者时间信息时即便两个价格接近，也不会判为已验证。API/Web/Desktop 继续使用已有结果结构，增加验证元数据；不添加新页面、CLI 参数或迁移。
+
+行情适配保留新浪日期/时间、腾讯第 30 字段时间戳，以及 Tushare 旧版日期/时间。Tushare Pro 实时行情使用官方 [rt_k](https://tushare.pro/document/1?doc_id=372)，显式请求默认不返回的 `trade_time`；该接口需单独开通权限，失败时沿用旧版降级，不再调用不存在的 `quotation`。接口名错误与真实权限不足分开记录。实时成交量统一为股，不将旧版新浪成交量再次除以 100。
+
+交叉验证优先复用本次字段补齐时取得的完整备用行情，不借用其时间戳冒充主源时间。Tushare 旧版与新浪视为同一底层行情源；Efinance 与东方财富同理，不构成独立验证。备用请求共用 2 秒预算，单源最多 1 秒，失败继续尝试其他源。不同交易日的补充字段不合并。
+
+盘中仍校验时间戳与时效；盘后、周末、节假日和盘前，只有提供者时间达到最近有效交易日的交易所收盘时点（允许 60 秒发布误差），才可复用收盘快照。旧交易日或尚未收盘的快照不因“休市”而通过验证。两源必须同时满足同交易日、时效及价格一致性要求；未知日历或时间仍降级。日志记录交易日、底层来源及各备用源失败原因。
+
+## 企业微信长报告
+
+`generate_wechat_dashboard` 和 `generate_single_stock_report` 保留完整业绩预期、新闻舆情、风险、催化、买入点、止损位、目标位及持仓建议，风险和催化列表也完整保留。传输按单只股票、章节、段落、换行或完整句子逐层分段，所有分页标记计入 UTF-8 字节预算。任一段失败会继续尝试其余段，最终返回失败状态。
+
+单个不可分割句子超过预算时，企业微信无法同时满足完整句子和 4096 字节硬限制，自动上传完整 `stock-report.txt` UTF-8 附件；上传失败明确返回失败，不截断句子。Text 类型仍限制为 2000 字节预算。明确标记为“结构化数据附录 / Structured Data Appendix”的系统内容只从推送副本隐藏，内部原始报告和已解析结果继续保留。
+
+本地、Docker、API 和桌面端均复用 Config 默认值和现有通知发送器；只有 Actions 通过 cron 自动覆盖新闻策略。无需更换 AI 模型或企业微信配置。
+
+字符串报告与可选 Jinja 微信模板均保留完整字段及列表。未验证行情集中展示一次风险提示，隐藏买卖点与仓位块，显示具体缺失原因和行情交易日。报告附检索结果的原始标题、来源、发布日期和链接；未知发布日期保持未知。研报及业绩检索仍为 180 天背景窗口，单独标为“研报/业绩背景”，不冒充近期新闻。来源只取实际进入分析的检索证据，不取 AI 生成的链接；Agent 结束后的补查不计入该次来源。
+
+## 云端手动验收
+
+在 Actions → 每日股票分析 → Run workflow 选择优化分支。`stocks-only` 明确不执行大盘；只测大盘选 `market-only`，同时测个股和大盘选 `full`。非交易日测试需勾选 `force_run`。这些模式会调用真实业务接口并可能使用现有生产 Webhook，人工验收前应确认测试范围和推送目标；仓库级 Secrets / Variables 会被各分支共享。离线 CI 不需要业务 Secrets，也不启动日分析工作流。
+
+## Offline verification / English configuration notes
+
+### 盘前边界与运行诊断
+
+盘前和非交易日优先从已保存的最新两根完整日线构造收盘快照，严格检查日期、OHLC、昨收及实际来源；不把交易所收盘时刻冒充提供者时间戳。当前日集合竞价作为另一份观察保留，不混入前一交易日指标。日线快照仍须经过独立来源验证，无法确认时继续中性降级。AkShare 日线底层来源不明确时不凭包装器名称认定独立。报告分别列出期望交易日与上游实际日期/时间。
+
+指数的无效零点价格改为缺失；全零市场宽度、未形成的成交额、领涨领跌重复且全平的占位榜不作为市场事实。未验证大盘生成确定性的数据显示说明，不使用模型生成的仓位、评分理由或交易计划。正常已验证行情继续使用原有模型路径。盘前使用开盘观察口径，报告时间使用市场时区，中文个股通知使用北京时间。
+
+批量任务返回值仍只包含成功分析，失败股票以独立失败清单展示，不记为观望、无评分、不进入回测。全部失败时也保存失败说明；如开启通知则发送失败清单。消息长度预算与分段规则保持不变。Tushare 的频率超限按限流处理，不再进入长期权限熔断；明确无访问权限仍按权限不足降级。
+
+公共大盘上下文在批量预取阶段按市场和目标交易日各准备一次，再启动个股计时，不占用每只股票的 `PER_STOCK_TIMEOUT_SECONDS` 预算。预取仍受现有超时和工作线程隔离约束；准备未完成时，本轮个股使用“无公共上下文”继续，不再次进入生成锁。失败清单移到汇总报告开头，首段即可看到未完成的股票。
+
+指数不会因首个来源返回一条记录就停止补源：所有来源共用 12 秒等待预算，单源最多 4 秒，保留每个指数的一整行来源数据，不跨日拼接字段。A 股六个主要指数未完整覆盖时，即便其中一个已验证，也不会启用市场评分。独立验证继续要求实际来源、交易日及有效时间戳；完整收盘日线按交易所收盘边界判断，缺少时间的盘中行情仍不通过。日线与实时行情、实际数据日期及来源分别展示，缺失值保持缺失。振幅由有效最高、最低及昨收计算，不能用默认 0 占位。
+
+通过验证的个股同样展示期望交易日、提供者日期/时间和主备来源；验证成功不会隐藏证据。盘中、午间休市与收盘集合竞价使用“盘中观察”，避免在收盘前使用全日复盘口径。
+
+交易所已收盘后，仍在十分钟时效窗口内的尾盘快照也必须满足收盘时点证据；例如 15:03 不能把 14:57 快照当作完整收盘。该要求同时适用于个股和指数，保留原有 60 秒发布误差容忍。
+
+公司新闻维度拒绝无直接公司关联的填充消息、其他代码的负面标题、乱码、AI 目标价二次稿及标题明确指向旧年份的无日期研报；不补造发布日期。检索材料不足会明确保留为空。
+
+无日期研报标题中的 `YYMMDD` / `YYYYMMDD` 分隔日期也用于识别过期材料，股票代码本身不当日期，标题日期不回填为发布日期。市场新闻额外排除入门问答、股池营销及明显情绪化标题，多个检索词的结果统一去重；原始来源、日期和链接仍保留。
+
+GitHub 定时只运行默认分支，手动选择优化分支不会更新 main 的定时任务。运行标题保留实际触发 cron，漏跑检查不会把延迟的盘后任务计作盘前任务。运行摘要记录事件、cron、分支、提交、新闻策略、成功/未完成数量及企业微信 API 接受段数；接口接受不等于客户端确认收到。
+
+企业微信逐页记录 `delivery_id`（本次发送）、`report_id`（内容标识）、`page`、UTF-8 `bytes`、完整内容 `sha256` 及 `accepted` / `failed` / `unknown_transport` 状态，不记录正文或凭据。网络超时不自动重发，以免接口已受理但响应丢失时重复推送；其余页继续发送。对照页码和内容摘要可区分同一页重复发送与不同页。Actions 摘要只读取普通日志，并按发送与页码去重，避免普通和调试日志造成双倍计数。分页上限仍包含页码标记。
+
+新增只读 `Analysis schedule diagnostics` 工作流在北京时间工作日 10:07、20:07 检查当日计划时段的运行记录，可手动运行。只使用 GitHub 自动生成的 `github.token`（Actions/Contents 只读），无需业务 Secrets，不调用股票接口、不自动补发。缺失、失败或超过等待窗口仍在运行时，以失败的检查结果提示维护者。该检查自身也依赖 GitHub 调度，不承诺准点或保证不漏跑；需要严格准点时应另行配置外部调度。合并前该新工作流的定时与手动入口均尚未在默认分支生效。
+
+Completed daily bars retain their real dates and sources without fabricated provider timestamps. Current-day auction observations remain separate. Independent cross-checks still gate confidence. Invalid zero index prices and empty/placeholder breadth and rankings remain unavailable. Unverified market reports use deterministic observations with no model allocation; verified quotes retain the model path. Incomplete stocks appear separately without scores or backtest records. Rate-limit errors no longer cause permission quarantine. Company evidence rejects unrelated negative headlines, garbled text, secondary AI target-price pages and explicitly old undated research. Clocks and pre-market language follow the market session.
+
+Shared market context is prepared once per market/session before individual stock deadlines start. A timed-out preparation remains unavailable for that batch instead of restarting under every stock's budget. Incomplete targets appear near the report header. Index sources share a 12-second budget with at most four seconds per source; partial coverage is supplemented using complete source rows, never mixed across sessions. All six CN main indices must be covered before market scoring can be enabled. Reports retain actual dates, snapshot types and sources; amplitude is derived from valid high/low/previous-close values. Verified stocks also expose both feeds and provider time. Intraday, lunch and closing-auction reports use observation headings.
+
+Market searches reject educational Q&A, promotional stock pools and sensational filler, then deduplicate across queries. Undated research with a clearly old compact date in its title is rejected without inventing a publication date. Each WeChat page logs a delivery ID, report ID, page number, UTF-8 byte size, SHA-256 and outcome without logging text or credentials. Transport uncertainty is not automatically retried. Summaries exclude debug duplicates and count unique delivery/page outcomes; API acceptance still does not prove client receipt.
+
+After the exchange close, a still-recent intraday timestamp is insufficient evidence of a completed session: a 14:57 snapshot checked at 15:03 remains partial. Both stock and index cross-checks enforce this boundary while retaining the existing 60-second close-publication tolerance.
+
+The read-only schedule diagnostic checks weekday expected runs at 10:07 and 20:07 Beijing time, using only the ephemeral GitHub Actions token. It never dispatches analysis or business notifications, needs no business Secrets, and itself depends on GitHub scheduling. Run summaries distinguish scheduled/manual branches, partial results and API acceptance. A successful request does not prove client receipt; neither this check nor GitHub cron guarantees punctual delivery. New schedules take effect only after review and merge into the default branch.
+
+The configuration table above uses the exact environment keys for local, Docker and Actions deployments. Scheduled news retrieval is resolved from the event's cron identity: Monday pre-market uses 3 days / `short`, Tuesday–Friday pre-market uses 1 day / `ultra_short`, and post-market uses 3 days / `short`. Manual dispatch honors Variables. Existing Secrets and model routes are preserved.
+
+Financial stages default to 20 seconds, fetches to 10 seconds, and one retry after failure. Financial core data survives optional endpoint timeouts. Tushare permission evidence is endpoint-specific and only available when the configured cloud runtime performs requests. Missing financial values remain unavailable; they are never fabricated or substituted with zero. Quote verification requires provider-side session evidence plus a bounded backup comparison. Unverified quotes produce low-confidence, neutral results without position sizing.
+
+WeChat reports retain complete narratives, paginate by sentence within UTF-8 byte limits, and fall back to a complete text attachment for an indivisible oversized sentence. System appendices are hidden only in the public copy.
+
+Provider timestamps survive the Sina, Tencent and Tushare adapters. Pro quotes use the documented `rt_k` endpoint and explicitly request `trade_time`; its separate entitlement is not implied by a valid Token. Legacy Sina volumes remain in shares. Invalid endpoint names are not classified as permission failures. Independent feed checks reuse acquired quotes, distinguish wrappers sharing an upstream feed, reject cross-session supplements, and share a two-second network budget. Completed-session snapshots can be reused after hours only with exchange-close timestamp evidence; intraday staleness checks remain strict.
+
+Both legacy and Jinja WeChat reports keep complete fields. Unverified results show one main notice and no entry/position block. Retrieved source titles, original publication dates and links are retained; historical research/earnings background is labelled separately. Agent sources are captured from tools used during analysis, not from later persistence-only searches. Manual `stocks-only` excludes market review; use `market-only` or `full` to test it, with `force_run` on a closed day. Manual integration runs can use real API credentials and production Webhooks; offline CI does neither.
+
+Run the focused offline checks from the repository root:
+
+```bash
+python -m pytest tests/test_analysis_schedule_policy.py tests/test_analysis_data_integrity.py tests/test_wechat_complete_reports.py
+python -m pytest tests/test_quote_provider_validation.py tests/test_report_source_provenance.py
+python -m pytest tests/test_intraday_delivery_followups.py tests/test_premarket_quality_followups.py
+python -m pytest tests/test_fundamental_context.py tests/test_fundamental_timeout_guard.py tests/test_fundamental_adapter.py tests/test_fundamental_adapter_contracts.py tests/test_chip_distribution_manager.py tests/test_search_news_freshness.py tests/test_notification_sender.py
+python scripts/generate_notification_actions_env_table.py --check
+```
+
+Tests simulate providers and HTTP responses; no live AI request, real Token, or real webhook is used. Long Chinese text and attachment tests provide reproducible report evidence without sending acceptance messages to production groups.

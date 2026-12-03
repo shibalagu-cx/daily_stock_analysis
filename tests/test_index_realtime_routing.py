@@ -308,6 +308,7 @@ class AugmentRealtimeIndexMarketTestCase(unittest.TestCase):
             ]
         )
         quote = SimpleNamespace(
+            quote_date="2026-08-26",
             price=101.0,
             open_price=100.0,
             high=102.0,

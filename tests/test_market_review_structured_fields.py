@@ -78,8 +78,10 @@ def _cn_overview(**overrides):
     base = dict(
         date="2026-06-05",
         indices=[
-            MarketIndex(code="000001", name="上证指数", current=3372.4, change_pct=0.9),
-            MarketIndex(code="399006", name="创业板指", current=2044.1, change_pct=0.7),
+            MarketIndex(code="000001", name="上证指数", current=3372.4, change_pct=0.9,
+                        quality_verification={"status": "verified"}),
+            MarketIndex(code="399006", name="创业板指", current=2044.1, change_pct=0.7,
+                        quality_verification={"status": "verified"}),
         ],
         up_count=1500,
         down_count=3600,
@@ -211,6 +213,20 @@ class TestStructuredAppendixExtraction:
 
 
 class TestPayloadStructuredFields:
+    @pytest.mark.parametrize("quality", [None, {"status": "unverified"}])
+    def test_unverified_indices_override_model_temperature_and_position_advice(self, quality):
+        ma = _make_analyzer(report_text=_appendix_report(FULL_APPENDIX))
+        overview = _cn_overview()
+        overview.indices[0].quality_verification = quality
+        ma.get_market_overview.return_value = overview
+
+        result = ma._run_daily_review_parts()
+
+        assert result.structured_payload["summary"]["temperature"] == 50
+        assert result.structured_payload["summary"]["position_advice"] is None
+        assert result.structured_payload["next_day_plan"]["position_advice"] is None
+        assert "重要市场行情尚未交叉验证" in result.report
+
     def test_full_appendix_populates_all_new_payload_fields(self):
         ma = _make_analyzer(report_text=_appendix_report(FULL_APPENDIX))
 
@@ -432,7 +448,7 @@ class TestPayloadStructuredFields:
         ma.config.report_language = "en"
         overview = MarketOverview(
             date="2026-06-05",
-            indices=[MarketIndex(code="SPX", name="S&P 500", current=5200.0, change_pct=0.6)],
+            indices=[MarketIndex(quality_verification={"status": "verified"}, code="SPX", name="S&P 500", current=5200.0, change_pct=0.6)],
         )
         ma.get_market_overview = MagicMock(return_value=overview)
 
@@ -468,7 +484,8 @@ class TestPayloadStructuredFields:
         ma.config.report_language = "en"
         overview = MarketOverview(
             date="2026-06-05",
-            indices=[MarketIndex(code="SPX", name="S&P 500", current=5200.0, change_pct=0.6)],
+            indices=[MarketIndex(code="SPX", name="S&P 500", current=5200.0, change_pct=0.6,
+                                 quality_verification={"status": "verified"})],
         )
         ma.get_market_overview = MagicMock(return_value=overview)
 
@@ -492,8 +509,8 @@ class TestIndexCommentMapping:
         return MarketOverview(
             date="2026-06-05",
             indices=[
-                MarketIndex(code="N225", name="日经225", current=40000.0, change_pct=0.5),
-                MarketIndex(code="TOPX", name="东证指数", current=2800.0, change_pct=-0.2),
+                MarketIndex(quality_verification={"status": "verified"}, code="N225", name="日经225", current=40000.0, change_pct=0.5),
+                MarketIndex(quality_verification={"status": "verified"}, code="TOPX", name="东证指数", current=2800.0, change_pct=-0.2),
             ],
         )
 
@@ -540,10 +557,10 @@ class TestIndexCommentMapping:
         overview = MarketOverview(
             date="2026-06-05",
             indices=[
-                MarketIndex(code="sh000001", name="上证指数", current=3372.4, change_pct=0.9),
-                MarketIndex(code="sz399001", name="深证成指", current=10200.0, change_pct=-0.3),
-                MarketIndex(code="SPX", name="标普500指数", current=5200.0, change_pct=0.6),
-                MarketIndex(code="HSCEI", name="国企指数", current=7000.0, change_pct=0.2),
+                MarketIndex(quality_verification={"status": "verified"}, code="sh000001", name="上证指数", current=3372.4, change_pct=0.9),
+                MarketIndex(quality_verification={"status": "verified"}, code="sz399001", name="深证成指", current=10200.0, change_pct=-0.3),
+                MarketIndex(quality_verification={"status": "verified"}, code="SPX", name="标普500指数", current=5200.0, change_pct=0.6),
+                MarketIndex(quality_verification={"status": "verified"}, code="HSCEI", name="国企指数", current=7000.0, change_pct=0.2),
             ],
         )
         ma = _make_analyzer(report_text="复盘")
@@ -570,8 +587,8 @@ class TestIndexCommentMapping:
         overview = MarketOverview(
             date="2026-06-05",
             indices=[
-                MarketIndex(code="SPX", name="标普500指数", current=5200.0, change_pct=0.6),
-                MarketIndex(code="IXIC", name="纳斯达克综合指数", current=16300.0, change_pct=0.8),
+                MarketIndex(quality_verification={"status": "verified"}, code="SPX", name="标普500指数", current=5200.0, change_pct=0.6),
+                MarketIndex(quality_verification={"status": "verified"}, code="IXIC", name="纳斯达克综合指数", current=16300.0, change_pct=0.8),
             ],
         )
         ma = _make_analyzer(report_text="复盘")
@@ -591,8 +608,8 @@ class TestIndexCommentMapping:
         overview = MarketOverview(
             date="2026-06-05",
             indices=[
-                MarketIndex(code="sh000001", name="上证指数", current=3372.4, change_pct=0.9),
-                MarketIndex(code="sh000016", name="上证50", current=2700.0, change_pct=0.4),
+                MarketIndex(quality_verification={"status": "verified"}, code="sh000001", name="上证指数", current=3372.4, change_pct=0.9),
+                MarketIndex(quality_verification={"status": "verified"}, code="sh000016", name="上证50", current=2700.0, change_pct=0.4),
             ],
         )
         ma = _make_analyzer(report_text="复盘")
@@ -614,8 +631,8 @@ class TestIndexCommentMapping:
         overview = MarketOverview(
             date="2026-06-05",
             indices=[
-                MarketIndex(code="sh000001", name="上证指数", current=3372.4, change_pct=0.9),
-                MarketIndex(code="sz399001", name="深证成指", current=10200.0, change_pct=-0.3),
+                MarketIndex(quality_verification={"status": "verified"}, code="sh000001", name="上证指数", current=3372.4, change_pct=0.9),
+                MarketIndex(quality_verification={"status": "verified"}, code="sz399001", name="深证成指", current=10200.0, change_pct=-0.3),
             ],
         )
         ma = _make_analyzer(report_text="复盘")

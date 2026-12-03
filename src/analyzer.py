@@ -4869,13 +4869,16 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | Latest Report Period | {report_date} | From structured financial report fields |
 | Revenue | {financial_report.get('revenue', 'N/A')} | |
 | Net Profit Attributable to Parent | {financial_report.get('net_profit_parent', 'N/A')} | |
+| Net Profit excluding non-recurring items | {financial_report.get('net_profit_deducted', 'N/A')} | |
+| Debt to Assets (%) | {financial_report.get('debt_to_assets', 'N/A')} | |
+| Source / Missing Reasons | {financial_report.get('source', financial_report.get('field_sources', 'N/A'))} / {financial_report.get('missing_reasons', {})} | |
 | Operating Cash Flow | {financial_report.get('operating_cash_flow', 'N/A')} | |
 | ROE | {financial_report.get('roe', 'N/A')} | |
 | TTM Cash Dividend per Share | {ttm_cash} | Cash dividends only, pre-tax |
 | TTM Dividend Yield | {ttm_yield} | Formula: TTM cash dividend per share / current price × 100% |
 | TTM Dividend Events | {ttm_count} | |
 
-> If any field above is N/A or missing, state clearly "data unavailable, cannot judge"; never fabricate.
+> If any field above is None/null/NaN/N/A or missing, state clearly "data unavailable, cannot judge"; never fabricate.
 """
             else:
                 prompt += f"""
@@ -4885,13 +4888,16 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 最近报告期 | {report_date} | 来自结构化财报字段 |
 | 营业收入 | {financial_report.get('revenue', 'N/A')} | |
 | 归母净利润 | {financial_report.get('net_profit_parent', 'N/A')} | |
+| 扣非净利润 | {financial_report.get('net_profit_deducted', 'N/A')} | |
+| 资产负债率(%) | {financial_report.get('debt_to_assets', 'N/A')} | |
+| 来源及缺失原因 | {financial_report.get('source', financial_report.get('field_sources', 'N/A'))} / {financial_report.get('missing_reasons', {})} | |
 | 经营现金流 | {financial_report.get('operating_cash_flow', 'N/A')} | |
 | ROE | {financial_report.get('roe', 'N/A')} | |
 | 近12个月每股现金分红 | {ttm_cash} | 仅现金分红、税前口径 |
 | TTM 股息率 | {ttm_yield} | 公式：近12个月每股现金分红 / 当前价格 × 100% |
 | TTM 分红事件数 | {ttm_count} | |
 
-> 若上述字段为 N/A 或缺失，请明确写“数据缺失，无法判断”，禁止编造。
+> 若上述字段为 None/null/NaN/N/A 或缺失，请明确写“数据缺失，无法判断”，禁止编造。
 """
 
         capital_flow_block = (

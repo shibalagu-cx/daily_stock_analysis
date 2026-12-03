@@ -312,3 +312,6 @@ If you use or build on this project, attribution with a link back to this reposi
 ## ⚠️ Disclaimer
 
 This project is for informational and educational purposes only. AI-generated analysis is not investment advice. Stock market investing involves risk; do your own research and consult a licensed financial advisor when needed.
+
+
+Scheduled news windows, financial timeouts, data verification and complete WeChat reports: [configuration and offline checks](analysis-quality.md#offline-verification--english-configuration-notes).
