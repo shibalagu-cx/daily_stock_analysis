@@ -68,6 +68,9 @@ def assess_quote(quote, *, session_date, now, session_close=None, max_age_second
         and provider_dt >= session_close - timedelta(seconds=60)
         and provider_dt <= now
     )
+    if require_timestamp and session_close is not None and session_close <= now and not closed_snapshot:
+        if "incomplete_daily_session" not in issues:
+            issues.append("incomplete_daily_session")
     old = max_age_seconds is not None and provider_dt is not None and (now - provider_dt).total_seconds() > max_age_seconds
     if (getattr(quote, "is_stale", False) or old) and not closed_snapshot:
         issues.append("stale_quote")

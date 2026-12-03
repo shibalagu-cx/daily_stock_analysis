@@ -86,6 +86,8 @@ Tushare 官方文档列明 [财务指标](https://tushare.pro/document/2?doc_id=
 
 通过验证的个股同样展示期望交易日、提供者日期/时间和主备来源；验证成功不会隐藏证据。盘中、午间休市与收盘集合竞价使用“盘中观察”，避免在收盘前使用全日复盘口径。
 
+交易所已收盘后，仍在十分钟时效窗口内的尾盘快照也必须满足收盘时点证据；例如 15:03 不能把 14:57 快照当作完整收盘。该要求同时适用于个股和指数，保留原有 60 秒发布误差容忍。
+
 公司新闻维度拒绝无直接公司关联的填充消息、其他代码的负面标题、乱码、AI 目标价二次稿及标题明确指向旧年份的无日期研报；不补造发布日期。检索材料不足会明确保留为空。
 
 无日期研报标题中的 `YYMMDD` / `YYYYMMDD` 分隔日期也用于识别过期材料，股票代码本身不当日期，标题日期不回填为发布日期。市场新闻额外排除入门问答、股池营销及明显情绪化标题，多个检索词的结果统一去重；原始来源、日期和链接仍保留。
@@ -101,6 +103,8 @@ Completed daily bars retain their real dates and sources without fabricated prov
 Shared market context is prepared once per market/session before individual stock deadlines start. A timed-out preparation remains unavailable for that batch instead of restarting under every stock's budget. Incomplete targets appear near the report header. Index sources share a 12-second budget with at most four seconds per source; partial coverage is supplemented using complete source rows, never mixed across sessions. All six CN main indices must be covered before market scoring can be enabled. Reports retain actual dates, snapshot types and sources; amplitude is derived from valid high/low/previous-close values. Verified stocks also expose both feeds and provider time. Intraday, lunch and closing-auction reports use observation headings.
 
 Market searches reject educational Q&A, promotional stock pools and sensational filler, then deduplicate across queries. Undated research with a clearly old compact date in its title is rejected without inventing a publication date. Each WeChat page logs a delivery ID, report ID, page number, UTF-8 byte size, SHA-256 and outcome without logging text or credentials. Transport uncertainty is not automatically retried. Summaries exclude debug duplicates and count unique delivery/page outcomes; API acceptance still does not prove client receipt.
+
+After the exchange close, a still-recent intraday timestamp is insufficient evidence of a completed session: a 14:57 snapshot checked at 15:03 remains partial. Both stock and index cross-checks enforce this boundary while retaining the existing 60-second close-publication tolerance.
 
 The read-only schedule diagnostic checks weekday expected runs at 10:07 and 20:07 Beijing time, using only the ephemeral GitHub Actions token. It never dispatches analysis or business notifications, needs no business Secrets, and itself depends on GitHub scheduling. Run summaries distinguish scheduled/manual branches, partial results and API acceptance. A successful request does not prove client receipt; neither this check nor GitHub cron guarantees punctual delivery. New schedules take effect only after review and merge into the default branch.
 

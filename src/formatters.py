@@ -363,7 +363,7 @@ def format_report_evidence(result, language="zh") -> str:
                 "backup_source_disagreement": "备用来源行情不一致", "calendar_unverified": "交易日历未确认",
                 "no_verified_independent_backup": "备用来源未完成交叉验证",
                 "invalid_ohlc": "开高低价格不完整或与现价不一致",
-                "incomplete_daily_session": "日线交易尚未完成",
+                "incomplete_daily_session": "未获得完整收盘快照",
             }
             message = ("; ".join(quality.get("issues") or ["unverified"]) if english else
                        "；".join(dict.fromkeys(reasons.get(issue, "行情信息不完整") for issue in quality.get("issues", []))))

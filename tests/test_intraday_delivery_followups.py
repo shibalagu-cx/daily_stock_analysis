@@ -102,6 +102,40 @@ def test_completed_daily_index_verifies_only_against_its_real_closed_session(now
     assert quality["provider_timestamp"] is None and quality["closed_session_snapshot"]
 
 
+@pytest.mark.parametrize("now,stamp,incomplete", [
+    (datetime(2026, 12, 3, 14, 58, tzinfo=TZ), "14:57:00", False),
+    (datetime(2026, 12, 3, 15, 3, tzinfo=TZ), "14:57:00", True),
+    (datetime(2026, 12, 3, 15, 3, tzinfo=TZ), "15:00:00", False),
+])
+def test_recent_timestamp_cannot_replace_exchange_close_evidence(now, stamp, incomplete):
+    from src.services.quote_validation import assess_quote
+    quality = assess_quote(SimpleNamespace(price=101, pre_close=100, high=102, low=99, change_pct=1,
+        quote_date="2026-12-03", provider_timestamp=f"2026-12-03T{stamp}+08:00"),
+        session_date="2026-12-03", now=now, session_close=datetime(2026, 12, 3, 15, 0, tzinfo=TZ),
+        max_age_seconds=600, require_timestamp=True)
+    assert ("incomplete_daily_session" in quality["issues"]) is incomplete
+
+
+@pytest.mark.parametrize("kind", ["stock", "index"])
+def test_postclose_cross_check_rejects_two_matching_but_partial_snapshots(kind):
+    now = datetime(2026, 12, 3, 15, 3, tzinfo=TZ)
+    manager = DataFetcherManager(fetchers=[Source("A", [row()])])
+    with patch("src.core.trading_calendar.get_market_now", return_value=now):
+        if kind == "index":
+            a = row(provider_timestamp="2026-12-03T14:57:00+08:00")
+            b = {**a, "source": "tencent"}
+            quality = manager._validate_index_quotes([a], "A", "cn", provider_batches=[("A", [a]), ("B", [b])])[0]["quality_verification"]
+        else:
+            from data_provider.realtime_types import UnifiedRealtimeQuote, RealtimeSource
+            values = dict(code="603077", name="fixture", price=101, pre_close=100, high=102, low=99,
+                open_price=100, change_pct=1, quote_date="2026-12-03", provider_timestamp="2026-12-03T14:57:00+08:00")
+            a = UnifiedRealtimeQuote(source=RealtimeSource.AKSHARE_SINA, **values)
+            b = UnifiedRealtimeQuote(source=RealtimeSource.TENCENT, **values)
+            manager._merge_quote_fields(a, b)
+            quality = manager.validate_quote_data("603077", a)
+    assert quality["status"] == "unverified" and "incomplete_daily_session" in quality["issues"]
+
+
 @pytest.mark.parametrize("kind", ["same_upstream", "old_daily", "missing_timestamp", "stale_timestamp"])
 def test_index_cross_check_never_invents_independence_or_freshness(kind):
     a, b = row(), row(source="tencent")
