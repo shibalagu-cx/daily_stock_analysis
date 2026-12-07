@@ -7,6 +7,13 @@ on:
     - cron: '37 0 * * 1'
     - cron: '37 0 * * 2-5'
     - cron: '17 10 * * 1-5'     # 周一到周五，UTC 10:17 = 北京时间 18:17
+    # 纯 GitHub 错峰兜底；同一计划时段只自动进入一次分析。
+    - cron: '47 0 * * 1'       # 周一 08:47
+    - cron: '57 0 * * 1'       # 周一 08:57
+    - cron: '47 0 * * 2-5'     # 周二至周五 08:47
+    - cron: '57 0 * * 2-5'     # 周二至周五 08:57
+    - cron: '27 10 * * 1-5'    # 工作日 18:27
+    - cron: '47 10 * * 1-5'    # 工作日 18:47
   
   # 手动触发
   workflow_dispatch:
@@ -27,6 +34,10 @@ on:
         type: boolean
 
 # 并发控制：同一时间只运行一个分析任务
+permissions:
+  contents: read
+  actions: read
+
 concurrency:
   group: stock-analysis
   cancel-in-progress: false
@@ -38,7 +49,7 @@ jobs:
     # 推荐位置仍是 Settings -> Secrets and variables -> Actions -> Repository variables。
     environment: STOCK_LIST
     # 添加超时限制，防止任务卡死
-    timeout-minutes: ${{ fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '30') }}
+    timeout-minutes: ${{ github.event_name == 'schedule' && 30 || fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '30') }}
     
     steps:
       - name: 随机延迟（避免固定时间访问）
@@ -52,19 +63,34 @@ jobs:
         with:
           python-version: '3.11'
           cache: 'pip'
+
+      - name: 检查计划时段与重复运行
+        id: schedule-guard
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python scripts/check_analysis_schedule.py guard --context "${{ runner.temp }}/analysis-slot.json"
       
       - name: 安装依赖
+        if: steps.schedule-guard.outputs.action != 'skip'
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
           python -c "import futu; print('✅ futu SDK import OK')"
       
       - name: 创建必要目录
+        if: steps.schedule-guard.outputs.action == 'run'
         run: |
           mkdir -p data logs reports
+
+      - name: 再次检查有效启动窗口
+        id: analysis-gate
+        if: steps.schedule-guard.outputs.action == 'run'
+        run: python scripts/check_analysis_schedule.py recheck --context "${{ runner.temp }}/analysis-slot.json"
       
       - name: 解析新闻检索模式
         id: news-policy
+        if: steps.analysis-gate.outputs.action == 'run'
         env:
           NEWS_MAX_AGE_DAYS: ${{ vars.NEWS_MAX_AGE_DAYS || secrets.NEWS_MAX_AGE_DAYS || '3' }}
           NEWS_STRATEGY_PROFILE: ${{ vars.NEWS_STRATEGY_PROFILE || secrets.NEWS_STRATEGY_PROFILE || 'short' }}
@@ -72,6 +98,7 @@ jobs:
 
       - name: 执行股票分析
         id: analysis
+        if: steps.analysis-gate.outputs.action == 'run'
         env:
           # ==========================================
           # AI 配置
@@ -594,27 +621,25 @@ jobs:
             python main.py $FORCE_RUN_ARG
           fi
       
-      - name: 汇总分析与推送状态
-        if: always()
+      - name: 验证自动分析结果
+        id: analysis-summary
+        if: always() && steps.schedule-guard.outcome == 'success' && steps.schedule-guard.outputs.action != 'skip'
         env:
           ANALYSIS_STEP_OUTCOME: ${{ steps.analysis.outcome }}
-        run: |
-          python - <<'PY'
-          import os
-          from pathlib import Path
-          from scripts.check_analysis_schedule import summarize_analysis_log
-          # Each INFO event is also present in the debug file; count it once.
-          files = sorted(p for p in Path('logs').glob('stock_analysis_*.log') if '_debug_' not in p.name)
-          text = '\n'.join(p.read_text(encoding='utf-8', errors='replace') for p in files)
-          summary = summarize_analysis_log(text, os.environ['ANALYSIS_STEP_OUTCOME'])
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
-              stream.write(summary)
-          print(summary)
-          PY
+          WECHAT_REQUIRED: ${{ secrets.WECHAT_WEBHOOK_URL != '' }}
+        run: python scripts/check_analysis_schedule.py finish --context "${{ runner.temp }}/analysis-slot.json"
+
+      - name: 发送调度异常通知
+        if: always() && steps.analysis-summary.outputs.alert == 'true'
+        env:
+          WECHAT_WEBHOOK_URL: ${{ secrets.WECHAT_WEBHOOK_URL }}
+          WECHAT_MSG_TYPE: ${{ vars.WECHAT_MSG_TYPE || secrets.WECHAT_MSG_TYPE || 'markdown' }}
+          WECHAT_MAX_BYTES: ${{ vars.WECHAT_MAX_BYTES || secrets.WECHAT_MAX_BYTES || '4000' }}
+        run: python scripts/check_analysis_schedule.py alert --context "${{ runner.temp }}/analysis-slot.json"
 
       - name: 上传分析报告
         uses: actions/upload-artifact@v6
-        if: always()
+        if: always() && steps.analysis.outcome != 'skipped' && steps.analysis.outcome != ''
         with:
           name: analysis-reports-${{ github.run_number }}
           path: |
@@ -623,11 +648,11 @@ jobs:
           retention-days: 30
       
       - name: 显示运行结果
-        if: always()
+        if: always() && steps.analysis.outcome != 'skipped' && steps.analysis.outcome != ''
         run: |
           echo ""
           echo "=========================================="
-          echo "📊 分析完成"
+          echo "📊 分析步骤结果: ${{ steps.analysis.outcome }}（是否推送请查看验证摘要）"
           echo "=========================================="
           if [ -d "reports" ] && [ "$(ls -A reports 2>/dev/null)" ]; then
             echo "生成的报告:"

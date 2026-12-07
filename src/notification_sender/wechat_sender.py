@@ -216,12 +216,15 @@ class WechatSender:
             response.raise_for_status()
             result = response.json()
             if result.get("errcode") != 0 or not result.get("media_id"):
+                logger.error("WeChat Work report attachment status=failed stage=upload")
                 return False
             response = requests.post(
                 self._wechat_url, json={"msgtype": "file", "file": {"media_id": result["media_id"]}},
                 timeout=timeout_seconds or 10, verify=self._webhook_verify_ssl,
             )
-            return response.status_code == 200 and response.json().get("errcode") == 0
+            accepted = response.status_code == 200 and response.json().get("errcode") == 0
+            logger.info("WeChat Work report attachment status=%s", "accepted" if accepted else "failed")
+            return accepted
         except (requests.RequestException, ValueError):
             logger.error("WeChat Work report attachment failed")
             return False

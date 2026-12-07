@@ -174,7 +174,7 @@ def test_schedule_diagnostics_never_treat_manual_branch_runs_as_scheduled_delive
         "created_at": "2026-12-03T00:40:00Z", "status": "completed", "conclusion": "success"}
     assert check_expected_runs(now, [run], "main")[0]["status"] == "missing"
     run["event"] = "schedule"
-    assert check_expected_runs(now, [run], "main")[0]["status"] == "success"
+    assert check_expected_runs(now, [run], "main")[0]["status"] == "unverified"
     run["conclusion"] = "failure"
     assert check_expected_runs(now, [run], "main")[0]["status"] == "failed"
     run["display_title"] = "每日股票分析 · schedule · 17 10 * * 1-5"

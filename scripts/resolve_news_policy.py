@@ -3,16 +3,27 @@ import json
 import os
 
 
+PRIMARY_SCHEDULES = {
+    "37 0 * * 1": ("pre_market_monday", "3", "short"),
+    "37 0 * * 2-5": ("pre_market", "1", "ultra_short"),
+    "17 10 * * 1-5": ("post_market", "3", "short"),
+}
+FALLBACK_SCHEDULES = {
+    "47 0 * * 1": "37 0 * * 1",
+    "57 0 * * 1": "37 0 * * 1",
+    "47 0 * * 2-5": "37 0 * * 2-5",
+    "57 0 * * 2-5": "37 0 * * 2-5",
+    "27 10 * * 1-5": "17 10 * * 1-5",
+    "47 10 * * 1-5": "17 10 * * 1-5",
+}
+
+
 def resolve_news_policy(event_name, schedule, days="3", profile="short"):
-    policies = {
-        "37 0 * * 1": ("pre_market_monday", "3", "short"),
-        "37 0 * * 2-5": ("pre_market", "1", "ultra_short"),
-        "17 10 * * 1-5": ("post_market", "3", "short"),
-    }
     if event_name == "schedule":
-        if schedule not in policies:
+        schedule = FALLBACK_SCHEDULES.get(schedule, schedule)
+        if schedule not in PRIMARY_SCHEDULES:
             raise ValueError("Unknown analysis schedule; refusing to infer mode from runner time")
-        return policies[schedule]
+        return PRIMARY_SCHEDULES[schedule]
     if not str(days).isdigit() or int(days) < 1:
         raise ValueError("NEWS_MAX_AGE_DAYS must be a positive integer")
     if profile not in {"ultra_short", "short", "medium", "long"}:

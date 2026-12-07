@@ -28,7 +28,7 @@ Variables 优先于兼容的同名 Secrets。新闻变量经独立解析步骤�
 | `17 10 * * 1-5` | 周一至周五 18:17 | 3 天 | `short` |
 | `workflow_dispatch` | 手动 | Variables，默认 3 天 | Variables，默认 `short` |
 
-按事件中的 **cron 身份** 判断检索策略；任务延迟至盘中、盘后甚至跨天，也不会改变该次检索策略。修改 cron 时须同步 `scripts/resolve_news_policy.py` 和测试；未知定时表达式会明确报错，避免默默选错模式。交易日检查、强制运行及 full / market-only / stocks-only 模式继续保留。实际新闻窗口沿用 `min(策略窗口, NEWS_MAX_AGE_DAYS)`。
+按事件中的 **cron 身份** 判断检索策略；错峰兜底继承原计划的策略，不按启动时钟猜测盘前/盘后。超过有效启动窗口的自动任务只发送调度异常提醒，不再执行过期分析。修改 cron 时须同步 `scripts/resolve_news_policy.py` 和测试；未知定时表达式会明确报错，避免默默选错模式。交易日检查、手动强制运行及 full / market-only / stocks-only 模式继续保留。实际新闻窗口沿用 `min(策略窗口, NEWS_MAX_AGE_DAYS)`。
 
 新闻沿用原有时效和相关性过滤；同标题副本按日期、官方来源及相关性择优，另按文章 URL（忽略追踪参数、片段）去重。来源、发布日期和原文链接进入新闻上下文。原日期不可确定的新闻仍沿用已有未知日期策略，不能据检索时间伪造发布日期。
 
@@ -96,7 +96,19 @@ GitHub 定时只运行默认分支，手动选择优化分支不会更新 main �
 
 企业微信逐页记录 `delivery_id`（本次发送）、`report_id`（内容标识）、`page`、UTF-8 `bytes`、完整内容 `sha256` 及 `accepted` / `failed` / `unknown_transport` 状态，不记录正文或凭据。网络超时不自动重发，以免接口已受理但响应丢失时重复推送；其余页继续发送。对照页码和内容摘要可区分同一页重复发送与不同页。Actions 摘要只读取普通日志，并按发送与页码去重，避免普通和调试日志造成双倍计数。分页上限仍包含页码标记。
 
-新增只读 `Analysis schedule diagnostics` 工作流在北京时间工作日 10:07、20:07 检查当日计划时段的运行记录，可手动运行。只使用 GitHub 自动生成的 `github.token`（Actions/Contents 只读），无需业务 Secrets，不调用股票接口、不自动补发。缺失、失败或超过等待窗口仍在运行时，以失败的检查结果提示维护者。该检查自身也依赖 GitHub 调度，不承诺准点或保证不漏跑；需要严格准点时应另行配置外部调度。合并前该新工作流的定时与手动入口均尚未在默认分支生效。
+### 纯 GitHub 定时兜底
+
+`每日股票分析` 保留 08:37 / 18:17 主计划，增加盘前 08:47、08:57 和盘后 18:27、18:47 两轮错峰兜底，均为北京时间工作日。周一盘前继承 3 天 / `short`，周二至周五继承 1 天 / `ultra_short`，盘后继承 3 天 / `short`。不增加平台、长期 Token 或业务配置项。
+
+所有日分析继续共用 `stock-analysis` 并发组。任务在安装依赖前用 `github.token` 的 Actions/Contents 只读权限检查同一计划时段的运行和步骤记录；已进入分析、已尝试发送异常提醒的时段，不再自动重跑，即使上次超时、失败、只发送了部分消息，或人工点击了 Re-run。依赖安装等在进入分析前失败，可在有效窗口内由兜底接替。旧运行标题没有 cron 身份且当天已尝试执行时，保守跳过并在摘要提示人工核实，不根据启动小时猜测其模式。
+
+以触发 cron 和 GitHub 运行创建时间定位计划时段，执行前再次检查实际时间。盘前最迟 09:00、盘后最迟 19:17 开始；自动任务整体超时上限 30 分钟。严重延迟、跨到周末时不添加 `--force-run`，只复用现有企业微信发送器发送简短的调度异常提醒，并让该次 Actions 保持失败状态。平台未提供原始计划日期，跨多个 cron 周期的延迟无法精确还原最初触发日；这些过期运行不会作为历史补报执行。
+
+自动任务还检查业务日志：部分股票失败、没有报告证据、已配置企业微信但没有 API 接收记录、分段发送失败或状态未知，都不能仅凭 Python 返回 0 判为成功。当天合法休市明确标记为跳过，不要求推送。已开始分析但后来被平台硬超时/取消的任务，最终步骤可能来不及发提醒；不会因此自动重复整轮分析。手动 `Run workflow` 保留原模式与 `force_run`，不参与自动时段去重，运行前须自行核实是否会重复发送。
+
+只读 `Analysis schedule diagnostics` 工作流仍在北京时间工作日 10:07、20:07 检查，也可手动运行。它读取分析与业务验证步骤，`completed_or_closed` 只表示验证通过或合法休市，不能证明群客户端收到消息；仅有绿色运行、没有步骤证据时标为未验证。缺失、失败或仍在运行会使检查失败；检查自身不调用业务接口、不发送通知、不补跑。
+
+额外兜底仍依赖同一 GitHub 调度，不能保证准点或完全不漏跑。仅推送优化分支不会改变 main 的定时任务；需要审核并合并 PR 后，默认分支才会使用这些计划。离线 CI 可验证逻辑；自动调度验收需合并后观察主计划或兜底记录、业务摘要和群内实际接收。出现异常可在 main 对合入提交做 revert PR，或临时停用日分析工作流；关闭 Actions 会同时停止主计划和兜底。
 
 Completed daily bars retain their real dates and sources without fabricated provider timestamps. Current-day auction observations remain separate. Independent cross-checks still gate confidence. Invalid zero index prices and empty/placeholder breadth and rankings remain unavailable. Unverified market reports use deterministic observations with no model allocation; verified quotes retain the model path. Incomplete stocks appear separately without scores or backtest records. Rate-limit errors no longer cause permission quarantine. Company evidence rejects unrelated negative headlines, garbled text, secondary AI target-price pages and explicitly old undated research. Clocks and pre-market language follow the market session.
 
@@ -124,8 +136,13 @@ Run the focused offline checks from the repository root:
 python -m pytest tests/test_analysis_schedule_policy.py tests/test_analysis_data_integrity.py tests/test_wechat_complete_reports.py
 python -m pytest tests/test_quote_provider_validation.py tests/test_report_source_provenance.py
 python -m pytest tests/test_intraday_delivery_followups.py tests/test_premarket_quality_followups.py
+python -m pytest tests/test_analysis_schedule_recovery.py tests/test_analysis_schedule_policy.py
 python -m pytest tests/test_fundamental_context.py tests/test_fundamental_timeout_guard.py tests/test_fundamental_adapter.py tests/test_fundamental_adapter_contracts.py tests/test_chip_distribution_manager.py tests/test_search_news_freshness.py tests/test_notification_sender.py
 python scripts/generate_notification_actions_env_table.py --check
 ```
 
 Tests simulate providers and HTTP responses; no live AI request, real Token, or real webhook is used. Long Chinese text and attachment tests provide reproducible report evidence without sending acceptance messages to production groups.
+
+The GitHub-only recovery stays in the existing daily workflow: primary slots at 08:37/18:17 Beijing time, backups at 08:47/08:57 and 18:27/18:47 on weekdays. Backups preserve Monday/Tuesday-Friday news policies. Read-only run/step metadata plus the shared concurrency group prevent automatic replay once analysis or an operational alert has been attempted, including reruns and partial/uncertain deliveries. Setup failures before analysis may recover within the window. Incomplete GitHub API reads fail closed; ambiguous legacy titles require manual review.
+
+Start deadlines are 09:00 and 19:17; scheduled jobs have a 30-minute timeout. The window is rechecked after setup. Expired runs send an operational WeChat alert through the existing sender, stay failed, and never force a stale weekend analysis. GitHub supplies the cron but no original planned date, so multi-cycle delays cannot be dated exactly. Business verification distinguishes accepted pages, partial failures, unconfirmed delivery and legitimate market closures; manual dispatch behavior is preserved. Hard cancellation can prevent final alerts. The independent diagnostics workflow remains read-only and does not equate green checks with client receipt. No new Secrets, Variables or runtime Config settings are required. All schedules still depend on GitHub, and only take effect on the default branch after PR review/merge. Roll back through a revert PR, or disable the daily workflow temporarily to stop all its slots.

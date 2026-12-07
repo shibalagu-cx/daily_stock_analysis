@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from scripts.resolve_news_policy import main, resolve_news_policy
+from scripts.resolve_news_policy import FALLBACK_SCHEDULES, main, resolve_news_policy
 from src.config import Config
 
 
@@ -49,7 +49,7 @@ def test_workflow_has_unique_required_mappings():
     assert "secrets.WECHAT_WEBHOOK_URL" in env["WECHAT_WEBHOOK_URL"]
     # PyYAML's YAML 1.1 loader interprets 'on' as True.
     triggers = workflow.get("on", workflow.get(True))
-    assert [s["cron"] for s in triggers["schedule"]] == ["37 0 * * 1", "37 0 * * 2-5", "17 10 * * 1-5"]
+    assert [s["cron"] for s in triggers["schedule"]] == ["37 0 * * 1", "37 0 * * 2-5", "17 10 * * 1-5", *FALLBACK_SCHEDULES]
 
 
 def test_config_defaults_and_variables():
