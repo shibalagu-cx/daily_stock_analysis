@@ -191,11 +191,21 @@ def guard_unverified_result(result, quote):
     # These model narratives can contain allocations/entry instructions too.
     # Keep raw_response as the internal, unmodified model evidence.
     for field in ("trend_analysis", "short_term_outlook", "medium_term_outlook", "technical_analysis",
-                  "ma_analysis", "volume_analysis", "pattern_analysis", "key_points", "agent_disagreement_explanation"):
+                  "ma_analysis", "volume_analysis", "pattern_analysis", "key_points"):
         if hasattr(result, field):
             setattr(result, field, "")
     dashboard["strategy_synthesis"] = {}
-    dashboard.pop("agent_disagreement_explanation", None)
+    explanation = dashboard.get("agent_disagreement_explanation")
+    if explanation is not None:
+        from src.schemas.report_schema import AgentDisagreementExplanation
+        try:
+            audit = AgentDisagreementExplanation.model_validate(explanation)
+        except (ValueError, TypeError):
+            audit = None
+        # Keep a canonical audit of a watch action already imposed by another
+        # guardrail. A conflicting/invalid audit cannot describe our final action.
+        if audit is None or audit.final_action != result.action:
+            dashboard.pop("agent_disagreement_explanation", None)
     dashboard["sentiment_score"] = 50
     core = dashboard.get("core_conclusion")
     if not isinstance(core, dict):

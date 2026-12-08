@@ -529,3 +529,14 @@ def test_tushare_statistics_adapter_retains_returned_dates_and_requests_realtime
         assert "trade_time" in value._call_api_with_rate_limit.call_args.kwargs["fields"].split(",")
     else:
         assert result["snapshot_kind"] == "daily_close"
+
+
+
+@pytest.mark.parametrize("region", ["cn", "hk", "us", "jp", "kr", "tw"])
+def test_statistical_session_verification_is_scoped_to_cn_callers(region):
+    value = market_analyzer()
+    value.region = region
+    value.data_manager = SimpleNamespace(get_market_stats=Mock(return_value={}))
+    value._get_market_statistics(MarketOverview(date="2026-12-07"))
+    value.data_manager.get_market_stats.assert_called_once_with(
+        purpose=f"market_review:{region}", **({"verify_session": True} if region == "cn" else {}))

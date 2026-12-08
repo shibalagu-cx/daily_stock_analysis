@@ -806,7 +806,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         try:
             logger.info("[Market] %s action=get_market_stats status=start", self._log_context())
 
-            stats = self.data_manager.get_market_stats(purpose=f"market_review:{self.region}", verify_session=True)
+            verification = {"verify_session": True} if self.region == "cn" else {}
+            stats = self.data_manager.get_market_stats(purpose=f"market_review:{self.region}", **verification)
 
             if stats:
                 overview.up_count = stats.get('up_count')
