@@ -290,7 +290,9 @@ def test_verified_indices_with_missing_breadth_cannot_enable_model_positions_or_
 def test_known_zero_limit_counts_are_valid_when_breadth_and_turnover_are_present():
     value = market_analyzer()
     overview = MarketOverview(date="2026-12-07", indices=complete_indices(), up_count=1000, down_count=2000,
-        flat_count=20, limit_up_count=0, limit_down_count=0, total_amount=10000)
+        flat_count=20, limit_up_count=0, limit_down_count=0, total_amount=10000,
+        statistics_verification={"status": "verified", "session_date": "2026-12-07", "quote_date": "2026-12-07",
+                                 "source": "sina", "backup_source": "tushare"})
     assert value._review_inputs_verified(overview)
 
 
@@ -335,3 +337,195 @@ def test_current_session_still_uses_premarket_observation_language(region):
     with patch("src.market_analyzer.get_market_now", return_value=morning):
         text = value._phase_report_text("大盘复盘\n明日交易计划", report_date="2026-12-07")
     assert "盘前观察" in text and "今日开盘观察计划" in text
+
+
+# PR review regressions: public advice, aggregate provenance, report periods.
+@pytest.mark.parametrize("renderer", [False, True])
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_unverified_advice_is_consistent_across_all_public_report_blocks(renderer, language):
+    from src.notification import NotificationService
+    from src.services.quote_validation import guard_unverified_result
+    result = AnalysisResult(code="600519", name="offline", sentiment_score=99, trend_prediction="看多",
+        operation_advice="买入", report_language=language, raw_response="raw 80% advice",
+        risk_warning="Buy 80%", technical_analysis="Buy 80%", short_term_outlook="Buy 80%",
+        dashboard={
+            "phase_decision": {"phase_context": {"phase": "intraday"}, "immediate_action": "Buy 80%",
+                              "watch_conditions": ["Buy 80%"], "next_check_time": "Buy 80%"},
+            "strategy_synthesis": {"final_signal": "buy", "confidence": .99, "supporting_skills": [
+                {"skill_id": "bull_trend", "signal": "buy", "confidence": .99}]},
+            "battle_plan": {"action_checklist": ["Buy 80%"], "sniper_points": {"ideal_buy": "80%"}},
+        })
+    original = copy.deepcopy(result.dashboard)
+    dashboard_alias = result.dashboard
+    guard_unverified_result(result, SimpleNamespace(quality_verification={"status": "unverified"}))
+    config = Config(stock_list=[], report_language=language, report_renderer_enabled=renderer)
+    with patch("src.notification.get_config", return_value=config), patch("src.services.report_renderer.get_config", return_value=config):
+        notifier = NotificationService()
+        reports = [notifier.generate_dashboard_report([result]), notifier.generate_wechat_dashboard([result]),
+                   notifier.generate_single_stock_report(result)]
+    assert all("80%" not in report and "99%" not in report for report in reports)
+    assert result.dashboard["strategy_synthesis"] == {}
+    assert result.dashboard["phase_decision"]["watch_conditions"] == []
+    assert result.raw_response == "raw 80% advice" and dashboard_alias == original
+    assert result.sentiment_score == 50 and result.action == "watch"
+
+
+def verified_stats(day="2026-12-07", source="tushare", **kwargs):
+    return {"up_count": 4900, "down_count": 100, "limit_up_count": 100, "limit_down_count": 0,
+            "total_amount": 10000, "source": source, "quote_date": day, "snapshot_kind": "daily_close", **kwargs}
+
+
+@pytest.mark.parametrize("kind", ["old_date", "missing_date", "same_feed", "disagreement", "missing_timestamp"])
+def test_statistics_cannot_borrow_verified_indices_or_claim_an_independent_date(kind):
+    from src.services.quote_validation import assess_market_stats, compare_market_stats
+    a, b = verified_stats(), verified_stats(source="tickflow")
+    if kind == "old_date": b["quote_date"] = "2026-12-04"
+    if kind == "missing_date": b.pop("quote_date")
+    if kind == "same_feed": b["source"] = "tushare"
+    if kind == "disagreement": b["total_amount"] = 5000
+    if kind == "missing_timestamp": b["snapshot_kind"] = "realtime"
+    check = lambda row: assess_market_stats(row, session_date="2026-12-07", now=NOW,
+                                             session_close=NOW.replace(hour=15, minute=0))
+    quality = compare_market_stats(a, b, check(a), check(b))
+    assert quality["status"] == "unverified"
+
+
+def test_verified_market_statistics_preserve_real_date_sources_and_payload():
+    from src.services.quote_validation import assess_market_stats, compare_market_stats
+    a, b = verified_stats(), verified_stats(source="tickflow")
+    check = lambda row: assess_market_stats(row, session_date="2026-12-07", now=NOW,
+                                             session_close=NOW.replace(hour=15, minute=0))
+    quality = compare_market_stats(a, b, check(a), check(b))
+    assert quality["status"] == "verified"
+    value = market_analyzer()
+    overview = MarketOverview(date="2026-12-07", indices=complete_indices(), statistics_verification=quality,
+                              **{key: a[key] for key in ("up_count", "down_count", "limit_up_count", "limit_down_count", "total_amount")})
+    with patch("src.market_analyzer.get_market_now", return_value=NOW):
+        assert value._review_inputs_verified(overview)
+        payload = value.build_market_review_payload(overview, [], "valid report")
+    assert payload["statistics_verification"]["source"] == "tushare"
+    assert payload["statistics_verification"]["backup_source"] == "tickflow"
+    assert value._build_market_light_scores(overview)["score"] > 70
+
+
+def test_old_unverified_statistics_never_enable_market_score_or_model_report():
+    value = market_analyzer()
+    value.data_manager = SimpleNamespace(get_market_stats=Mock(return_value={
+        **verified_stats(day="2026-12-04"), "quality_verification": {"status": "unverified", "quote_date": "2026-12-04"}}))
+    overview = MarketOverview(date="2026-12-07", indices=complete_indices())
+    value._get_market_statistics(overview)
+    assert not value._review_inputs_verified(overview)
+    assert value._build_market_light_scores(overview)["score"] == 50
+    value.get_market_overview = Mock(return_value=overview)
+    value.search_market_news = Mock(return_value=[])
+    value._merge_persisted_market_intelligence = Mock(return_value=[])
+    value.generate_market_review = Mock(side_effect=AssertionError("No model request"))
+    with patch("src.market_analyzer.get_market_now", return_value=NOW):
+        report = value._run_daily_review_parts()
+    assert report.structured_payload["summary"]["position_advice"] is None
+    assert "2026-12-04" in report.report
+
+
+def test_manager_cross_checks_only_distinct_source_statistics_with_original_session():
+    sources = [SimpleNamespace(name=name, priority=i, get_market_stats=Mock(return_value=data))
+        for i, (name, data) in enumerate([
+            ("TushareFetcher", verified_stats()), ("EfinanceFetcher", verified_stats(source="tushare")),
+            ("TickStatsFixture", verified_stats(source="tickflow"))])]
+    manager = DataFetcherManager(fetchers=sources)
+    with patch.object(manager, "_get_tickflow_fetcher", return_value=None), patch("src.core.trading_calendar.get_market_now", return_value=NOW):
+        result = manager.get_market_stats(verify_session=True)
+    assert all(source.get_market_stats.call_count == 1 for source in sources)
+    assert result["quality_verification"]["status"] == "verified"
+    assert result["quality_verification"]["source"] != result["quality_verification"]["backup_source"]
+
+
+def test_market_stats_metadata_never_uses_receipt_day_or_mixed_sessions():
+    from data_provider.realtime_types import market_stats_metadata
+    valid = [{"trade_date": "20261207"}, {"trade_date": "20261207"}]
+    assert market_stats_metadata(valid, source="tushare", snapshot_kind="daily_close")["quote_date"] == "2026-12-07"
+    for rows in ([{}, {}], [{"trade_date": "20261207"}, {"trade_date": "20261204"}]):
+        assert "quote_date" not in market_stats_metadata(rows, source="tushare")
+    dated = [{"trade_time": "2026-12-07 14:57:00"}, {"trade_time": "2026-12-07 15:00:00"}]
+    assert "14:57:00" in market_stats_metadata(dated, source="tushare")["provider_timestamp"]
+
+
+@pytest.mark.parametrize("periods", [["2099-09-30"], ["invalid"], [None]])
+def test_invalid_only_financial_periods_cannot_fall_back_to_first_row(periods):
+    from data_provider.fundamental_adapter import AkshareFundamentalAdapter, _extract_latest_row
+    frame = pd.DataFrame({"报告期": periods, "营业收入": [999] * len(periods)})
+    assert _extract_latest_row(frame, "600519") is None
+    with patch.object(AkshareFundamentalAdapter, "_call_df_candidates", return_value=(frame, "offline", [])):
+        bundle = AkshareFundamentalAdapter().get_fundamental_bundle("600519", financial_only=True)
+    assert not bundle["earnings"].get("financial_report") and not bundle["growth"]
+
+
+def test_financial_period_priority_and_announcement_dates_cannot_restore_future_rows():
+    from data_provider.fundamental_adapter import _extract_latest_row
+    frame = pd.DataFrame({"报告期": ["2099-09-30", "2026-09-30", "2026-06-30"],
+                          "日期": ["2026-09-30"] * 3, "ann_date": ["20261001", "20991001", "20260801"],
+                          "营业收入": [999, 998, 100]})
+    assert _extract_latest_row(frame, "600519")["营业收入"] == 100
+
+
+
+def test_future_financial_core_is_rejected_again_at_the_aggregation_boundary():
+    manager = DataFetcherManager(fetchers=[SimpleNamespace(name="OfflineFixture", priority=1)])
+    core = {"earnings": {"financial_report": {"report_date": "2099-09-30", "revenue": 999}},
+            "growth": {"roe": 99}}
+    cfg = Config(stock_list=[])
+    with patch("src.config.get_config", return_value=cfg), patch.object(manager._fundamental_adapter, "get_fundamental_bundle", side_effect=[core, {}]):
+        bundle, _, _ = manager._fetch_cn_fundamental_bundle("600519", 1)
+    assert not bundle["earnings"].get("financial_report") and not bundle["growth"]
+    assert "akshare:invalid_or_future_report_period" in bundle["errors"]
+
+
+def test_market_statistics_timeout_does_not_block_a_fast_independent_backup():
+    from threading import Event
+    import time
+    release = Event()
+    def hang():
+        release.wait(3)
+    sources = [SimpleNamespace(name="SlowStatsFixture", priority=0, get_market_stats=hang),
+        SimpleNamespace(name="StatsA", priority=1, get_market_stats=lambda: verified_stats()),
+        SimpleNamespace(name="StatsB", priority=2, get_market_stats=lambda: verified_stats(source="sina"))]
+    manager = DataFetcherManager(fetchers=sources)
+    bounded = manager._run_with_timeout
+    try:
+        with patch.object(manager, "_get_tickflow_fetcher", return_value=None), patch("src.core.trading_calendar.get_market_now", return_value=NOW), patch.object(manager, "_run_with_timeout", side_effect=lambda task, budget, *args, **kwargs: bounded(task, min(.03, budget), *args, **kwargs)):
+            start = time.monotonic()
+            result = manager.get_market_stats(verify_session=True)
+        assert result["quality_verification"]["status"] == "verified"
+        assert time.monotonic() - start < .5
+    finally:
+        release.set()
+
+
+
+def test_suspended_rows_do_not_date_or_invalidate_the_measured_market_statistics():
+    from data_provider.realtime_types import market_stats_metadata
+    rows = [{"trade_date": "20261207", "amount": 1000}, {"trade_date": "20261204", "amount": 0}]
+    assert market_stats_metadata(rows, source="tushare")["quote_date"] == "2026-12-07"
+    rows[1]["amount"] = 1000
+    assert "quote_date" not in market_stats_metadata(rows, source="tushare")
+
+
+@pytest.mark.parametrize("realtime", [False, True])
+def test_tushare_statistics_adapter_retains_returned_dates_and_requests_realtime_time(realtime):
+    from data_provider.tushare_fetcher import TushareFetcher
+    value = TushareFetcher.__new__(TushareFetcher)
+    value._api = object()
+    value._get_china_now = Mock(return_value=NOW.replace(hour=12 if realtime else 18))
+    value._get_trade_dates = Mock(return_value=["20261204", "20261207"])
+    value.is_api_denied = Mock(return_value=False)
+    raw = pd.DataFrame([{"ts_code": "600519.SH", "name": "offline", "close": 101,
+                         "pre_close": 100, "amount": 1000, "trade_date": "20261204",
+                         "trade_time": "2026-12-04 15:00:00"}])
+    value._call_api_with_rate_limit = Mock(side_effect=[raw] if realtime else [
+        raw.drop(columns=["name"]), raw[["ts_code", "name"]]])
+    result = value.get_market_stats()
+    assert result["quote_date"] == "2026-12-04"  # Not the requested/receipt day, Dec 7.
+    assert result["source"] == "tushare"
+    if realtime:
+        assert "trade_time" in value._call_api_with_rate_limit.call_args.kwargs["fields"].split(",")
+    else:
+        assert result["snapshot_kind"] == "daily_close"

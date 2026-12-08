@@ -136,6 +136,31 @@ def provider_session_metadata(*, date_value=None, time_value=None, timestamp_val
     return result
 
 
+def market_stats_metadata(rows, *, source, snapshot_kind="realtime") -> Dict[str, Any]:
+    """Retain aggregate session evidence only when every input row supplies it."""
+    metadata = []
+    for row in rows:
+        # Suspended/zero-turnover rows are excluded by the statistics calculators;
+        # their last-traded timestamps must not date today's measured aggregate.
+        amount_key = next((key for key in ("amount", "成交额") if key in row), None)
+        if amount_key and safe_float(row[amount_key]) == 0:
+            continue
+        item = provider_session_metadata(
+            date_value=next((row[k] for k in ("quote_date", "trade_date", "日期") if row.get(k) is not None), None),
+            time_value=row.get("时间"),
+            timestamp_value=next((row[k] for k in ("provider_timestamp", "trade_time", "更新时间") if row.get(k) is not None), None),
+        )
+        metadata.append(item)
+    result = {"source": source, "snapshot_kind": snapshot_kind}
+    dates = {item.get("quote_date") for item in metadata}
+    if metadata and len(dates) == 1 and None not in dates:
+        result["quote_date"] = dates.pop()
+        stamps = [item.get("provider_timestamp") for item in metadata]
+        if all(stamps):
+            result["provider_timestamp"] = min(stamps)
+    return result
+
+
 def quote_source_identity(quote) -> str:
     """Identify the underlying feed, including wrappers of the same provider."""
     explicit = getattr(quote, "upstream_source", None)

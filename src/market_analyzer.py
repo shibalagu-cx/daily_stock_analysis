@@ -243,6 +243,7 @@ class MarketOverview:
     limit_up_count: Optional[int] = None
     limit_down_count: Optional[int] = None
     total_amount: Optional[float] = None
+    statistics_verification: Optional[Dict[str, Any]] = None
     # north_flow: float = 0.0           # 北向资金净流入（亿元）- 已废弃，接口不可用
     
     # 板块涨幅榜
@@ -805,7 +806,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         try:
             logger.info("[Market] %s action=get_market_stats status=start", self._log_context())
 
-            stats = self.data_manager.get_market_stats(purpose=f"market_review:{self.region}")
+            stats = self.data_manager.get_market_stats(purpose=f"market_review:{self.region}", verify_session=True)
 
             if stats:
                 overview.up_count = stats.get('up_count')
@@ -814,6 +815,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 overview.limit_up_count = stats.get('limit_up_count')
                 overview.limit_down_count = stats.get('limit_down_count')
                 overview.total_amount = stats.get('total_amount')
+                overview.statistics_verification = stats.get('quality_verification')
 
                 logger.info(
                     "[Market] %s action=get_market_stats status=success up=%s down=%s flat=%s "
@@ -1268,6 +1270,9 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 
         if light is not None:
             payload["market_light"] = light
+
+        if overview.statistics_verification is not None:
+            payload["statistics_verification"] = overview.statistics_verification
 
         if has_breadth_data:
             payload["breadth"] = {
@@ -2202,7 +2207,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         """Build the canonical Market Light scores used by reports and alerts."""
 
         participants = (overview.up_count or 0) + (overview.down_count or 0)
-        breadth_available = bool(self.profile.has_market_stats and participants > 0)
+        statistics_verified = self._statistics_verified(overview)
+        breadth_available = bool(self.profile.has_market_stats and participants > 0 and statistics_verified)
         breadth_score = 50
         if breadth_available:
             breadth_score = int((overview.up_count or 0) / participants * 100)
@@ -2215,7 +2221,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             index_score = int(max(0, min(100, 50 + avg_change * 12)))
 
         limit_total = (overview.limit_up_count or 0) + (overview.limit_down_count or 0)
-        limit_available = bool(self.profile.has_market_stats and limit_total > 0)
+        limit_available = bool(self.profile.has_market_stats and limit_total > 0 and statistics_verified)
         limit_score = 50
         if limit_available:
             limit_score = int(overview.limit_up_count / limit_total * 100)
@@ -2782,10 +2788,21 @@ Market conditions can change quickly. The data above is for reference only and d
             for idx in overview.indices
         )
 
+    @staticmethod
+    def _statistics_verified(overview):
+        quality = overview.statistics_verification or {}
+        sessions = {(idx.quality_verification or {}).get("session_date") or overview.date for idx in overview.indices} or {overview.date}
+        return (len(sessions) == 1 and quality.get("status") == "verified" and not quality.get("issues")
+                and quality.get("session_date") in sessions and quality.get("quote_date") in sessions
+                and bool(quality.get("source")) and bool(quality.get("backup_source"))
+                and quality["source"] != quality["backup_source"])
+
     def _review_inputs_verified(self, overview):
         if not self._quotes_verified(overview):
             return False
         if getattr(self, "region", "cn") == "cn" and self.profile.has_market_stats:
+            if not self._statistics_verified(overview):
+                return False
             # Verified indices alone cannot stand in for absent breadth/turnover.
             values = [number(getattr(overview, key)) for key in (
                 "up_count", "down_count", "limit_up_count", "limit_down_count")]
@@ -2834,6 +2851,11 @@ Market conditions can change quickly. The data above is for reference only and d
         if any(getattr(overview, key) is not None for key in ("up_count", "down_count", "total_amount")):
             stats = ("Some breadth/turnover fields were obtained; completeness and session verification are not established."
                      if english else "已取得部分市场宽度或成交额字段，但本轮完整性、交易日或交叉验证尚不充分，暂不据此判断资金与情绪。")
+        if overview.statistics_verification:
+            quality = overview.statistics_verification
+            stats += (f"\n{'Statistics date / source / validation' if english else '统计日期 / 来源 / 验证'}: "
+                      f"{quality.get('quote_date') or 'N/A'} / {quality.get('source') or 'N/A'} / "
+                      f"{quality.get('status') or 'unverified'} ({', '.join(quality.get('issues') or [])})")
         heading = f"## {overview.date} {self._get_market_scope_name()} {title}" if premarket else self._phase_report_text(self._get_review_title(overview.date), report_date=overview.date) + (" · Unverified data" if english else " · 数据未验证")
         rows = [heading, "", "### 1. Market Summary" if english else "### 一、盘面总览", notice,
                 f"{'Reference session' if english else '参考交易日'}: {target}", ""]

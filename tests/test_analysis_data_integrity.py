@@ -181,6 +181,8 @@ def test_unverified_market_indices_cannot_create_bullish_score():
         assert analyzer._build_market_light_scores(overview)["score"] == 50
         overview.flat_count = 0
         overview.total_amount = 10000
+        overview.statistics_verification = {"status": "verified", "session_date": "2026-11-27",
+                                            "quote_date": "2026-11-27", "source": "sina", "backup_source": "tushare"}
         assert analyzer._build_market_light_scores(overview)["score"] > 70
 
 

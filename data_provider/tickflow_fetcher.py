@@ -38,7 +38,7 @@ from .base import (
     is_st_stock,
     normalize_stock_code,
 )
-from .realtime_types import RealtimeSource, UnifiedRealtimeQuote, safe_int
+from .realtime_types import RealtimeSource, UnifiedRealtimeQuote, safe_int, market_stats_metadata
 
 
 logger = logging.getLogger(__name__)
@@ -1133,6 +1133,10 @@ class TickFlowFetcher(BaseFetcher):
             logger.warning("[TickFlowFetcher] no valid A-share rows for market stats")
             return None
 
+        stats.update(market_stats_metadata([
+            {"provider_timestamp": self._format_provider_timestamp(q.get("timestamp") or q.get("time") or q.get("ts"))}
+            for q in quotes if q and self._is_cn_equity_symbol(str(q.get("symbol") or "").strip().upper())
+        ], source="tickflow"))
         return stats
 
     def get_sector_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:

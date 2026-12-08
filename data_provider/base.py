@@ -3690,8 +3690,11 @@ class DataFetcherManager:
 
     def get_market_stats(
         self, *, purpose: str = "unspecified", include_provider: bool = False, allow_cache: bool = True,
+        verify_session: bool = False,
     ) -> Dict[str, Any]:
         """获取市场涨跌统计（自动切换数据源）"""
+        if verify_session:
+            return self._get_verified_market_stats(purpose, include_provider=include_provider, allow_cache=allow_cache)
         logger.info("[MarketStats] component=market_stats action=start purpose=%s", purpose)
         stats_kwargs = {} if allow_cache else {"allow_cache": False}
         tickflow_fetcher = self._get_tickflow_fetcher()
@@ -3760,6 +3763,56 @@ class DataFetcherManager:
                 continue
         logger.warning("[MarketStats] component=market_stats action=complete status=empty purpose=%s", purpose)
         return {}
+
+    def _get_verified_market_stats(self, purpose, *, include_provider, allow_cache):
+        """Reuse providers under the same bounded source policy as index verification."""
+        from src.core.trading_calendar import build_market_phase_context, get_market_now, _session_open_close_for_today
+        from src.services.quote_validation import assess_market_stats, compare_market_stats
+        now = get_market_now("cn")
+        phase = build_market_phase_context(market="cn", current_time=now)
+        session = phase.effective_daily_bar_date if phase.phase in {"premarket", "non_trading"} else phase.session_date
+        _, close = _session_open_close_for_today("cn", now.replace(year=session.year, month=session.month, day=session.day))
+        tickflow = self._get_tickflow_fetcher()
+        providers = ([tickflow] if tickflow is not None else []) + [
+            f for f in self._get_fetchers_snapshot() if f.name != "TickFlowFetcher"]
+        deadline = time.monotonic() + 12.0
+        candidates, attempts = [], []
+        for provider in providers:
+            remaining = deadline - time.monotonic()
+            method = getattr(provider, "get_market_stats", None)
+            if remaining <= 0:
+                break
+            if not callable(method):
+                continue
+            kwargs = {} if allow_cache else {"allow_cache": False}
+            data, error, elapsed = self._run_with_timeout(lambda m=method: m(**kwargs), min(4.0, remaining),
+                "market_statistics", quarantine_key=(provider.name, "market_statistics"))
+            if not isinstance(data, dict) or not data:
+                attempts.append({"provider": provider.name, "issues": ["unavailable_or_timeout"]})
+                continue
+            quality = assess_market_stats(data, session_date=session.isoformat(), now=now, session_close=close)
+            if phase.is_trading_day is None:
+                quality["issues"].append("calendar_unverified")
+            attempts.append({"provider": provider.name, "source": quality["source"],
+                             "issues": list(quality["issues"]), "duration_ms": elapsed})
+            logger.info("Market stats validation purpose=%s provider=%s source=%s date=%s issues=%s",
+                        purpose, provider.name, quality["source"], quality["quote_date"], quality["issues"])
+            for backup, backup_quality, _ in candidates:
+                compared = compare_market_stats(data, backup, quality, backup_quality)
+                if compared["status"] == "verified":
+                    compared["attempts"] = attempts
+                    return {**data, "quality_verification": compared,
+                            **({"provider": provider.name} if include_provider else {})}
+            candidates.append((data, quality, provider.name))
+        if not candidates:
+            return {}
+        data, quality, provider_name = min(candidates, key=lambda item: len(item[1]["issues"]))
+        quality = {**quality, "issues": list(quality["issues"])}
+        if not quality["issues"]:
+            quality["issues"].append("no_verified_independent_backup")
+        quality["attempts"] = attempts
+        return {**data, "quality_verification": quality,
+                **({"provider": provider_name} if include_provider else {})}
 
     def _run_with_timeout(
         self,
@@ -3883,7 +3936,7 @@ class DataFetcherManager:
 
     def _fetch_cn_fundamental_bundle(self, stock_code: str, budget_seconds: float):
         """Preserve partial financial results under one monotonic stage deadline."""
-        from .fundamental_adapter import _safe_float
+        from .fundamental_adapter import _safe_float, _normalize_report_date
 
         start = time.monotonic()
         config = self._get_fundamental_config()
@@ -3910,6 +3963,16 @@ class DataFetcherManager:
             bundle.setdefault("errors", []).append("akshare:financial_core_unavailable")
         earnings = bundle.setdefault("earnings", {})
         report = dict(earnings.get("financial_report") or {})
+        if report.get("report_date"):
+            period = _normalize_report_date(report["report_date"])
+            if period is None or pd.Timestamp(period) > pd.Timestamp.now():
+                logger.warning("Financial core rejected stock=%s reason=invalid_or_future_report_period", stock_code)
+                earnings.pop("financial_report", None)
+                bundle["growth"] = {}
+                bundle.setdefault("errors", []).append("akshare:invalid_or_future_report_period")
+                report = {}
+            else:
+                report["report_date"] = period
         if report and not report.get("report_date"):
             bundle["unperiodized_financial_report"] = report
             earnings.pop("financial_report", None)

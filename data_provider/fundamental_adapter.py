@@ -313,12 +313,20 @@ def _extract_latest_row(df: pd.DataFrame, stock_code: str) -> Optional[pd.Series
         return None
 
     # Provider ordering is not a report-period contract.
-    for column in ("报告期", "报告日期", "截止日期", "日期", "end_date"):
-        if column in df:
-            dates = pd.to_datetime(df[column].astype(str), errors="coerce")
-            valid = df.loc[dates.notna() & (dates <= pd.Timestamp.now())]
-            if not valid.empty:
-                return valid.loc[pd.to_datetime(valid[column].astype(str)).idxmax()]
+    date_columns = [c for c in ("报告期", "报告日期", "截止日期", "统计截止日期", "日期", "end_date") if c in df]
+    if date_columns:
+        column = date_columns[0]
+        dates = pd.to_datetime(df[column].astype(str), errors="coerce")
+        eligible = dates.notna() & (dates <= pd.Timestamp.now())
+        for announcement_column in ("ann_date", "公告日期", "公告日"):
+            if announcement_column in df:
+                announced = pd.to_datetime(df[announcement_column].astype(str), errors="coerce")
+                eligible &= announced.notna() & (announced <= pd.Timestamp.now())
+        valid = df.loc[eligible]
+        if not valid.empty:
+            return valid.iloc[pd.to_datetime(valid[column].astype(str)).argmax()]
+        logger.warning("Financial rows rejected: no valid reported period")
+        return None
     return df.iloc[0]
 
 

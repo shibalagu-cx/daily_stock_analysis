@@ -3984,6 +3984,8 @@ class TestMarketAnalyzerBypassFix:
                     change_pct=0.36,
                 )
             ],
+            statistics_verification={"status": "verified", "session_date": "2026-03-05", "quote_date": "2026-03-05",
+                                     "source": "sina", "backup_source": "tushare"},
             up_count=3200,
             down_count=1800,
             limit_up_count=88,
@@ -4123,6 +4125,8 @@ class TestMarketAnalyzerBypassFix:
                     amount=145000000000.0,
                 )
             ],
+            statistics_verification={"status": "verified", "session_date": "2026-03-05", "quote_date": "2026-03-05",
+                                     "source": "sina", "backup_source": "tushare"},
             up_count=3200,
             down_count=1800,
             flat_count=100,
@@ -4175,6 +4179,8 @@ Sector text.
                     amplitude=1.1,
                 )
             ],
+            statistics_verification={"status": "verified", "session_date": "2026-03-05", "quote_date": "2026-03-05",
+                                     "source": "sina", "backup_source": "tushare"},
             up_count=3200,
             down_count=1800,
             flat_count=100,
@@ -4481,6 +4487,8 @@ Index text.
                 MarketIndex(quality_verification={"status": "verified"}, code="000001", name="上证指数", current=3200, change_pct=-1.8),
                 MarketIndex(quality_verification={"status": "verified"}, code="399001", name="深证成指", current=9800, change_pct=-2.4),
             ],
+            statistics_verification={"status": "verified", "session_date": "2026-03-06", "quote_date": "2026-03-06",
+                                     "source": "sina", "backup_source": "tushare"},
             up_count=900,
             down_count=4100,
             limit_up_count=10,
@@ -4512,6 +4520,8 @@ Index text.
                 MarketIndex(quality_verification={"status": "verified"}, code="000001", name="SSE Composite", current=3200, change_pct=-1.8),
                 MarketIndex(quality_verification={"status": "verified"}, code="399001", name="SZSE Component", current=9800, change_pct=-2.4),
             ],
+            statistics_verification={"status": "verified", "session_date": "2026-03-06", "quote_date": "2026-03-06",
+                                     "source": "sina", "backup_source": "tushare"},
             up_count=900,
             down_count=4100,
             limit_up_count=10,
@@ -4736,6 +4746,8 @@ Index text.
                 MarketIndex(current=100, quality_verification={"status": "verified"}, code=code, name=code, change_pct=change)
                 for code, change in zip(codes, (1.0, -0.5))
             ],
+            statistics_verification={"status": "verified", "session_date": "2026-11-06", "quote_date": "2026-11-06",
+                                     "source": "sina", "backup_source": "tushare"},
             up_count=600 if region == "cn" else 0,
             down_count=400 if region == "cn" else 0,
             limit_up_count=30 if region == "cn" else 0,
@@ -4796,6 +4808,8 @@ Index text.
                 indices=[
                     MarketIndex(quality_verification={"status": "verified"}, code="SPX", name="S&P 500", current=5200.0, change_pct=0.6),
                 ],
+                statistics_verification={"status": "verified", "session_date": "2026-03-18", "quote_date": "2026-03-18",
+                                         "source": "sina", "backup_source": "tushare"},
                 up_count=1000,
                 down_count=400,
                 limit_up_count=10,
@@ -4840,6 +4854,8 @@ Index text.
                 indices=[
                     MarketIndex(quality_verification={"status": "verified"}, code="000001", name="上证指数", current=3200.0, change_pct=0.6),
                 ],
+                statistics_verification={"status": "verified", "session_date": "2026-03-18", "quote_date": "2026-03-18",
+                                         "source": "sina", "backup_source": "tushare"},
                 up_count=0,
                 down_count=0,
                 flat_count=0,
@@ -4865,6 +4881,8 @@ Index text.
                 indices=[
                     MarketIndex(quality_verification={"status": "verified"}, code="000001", name="上证指数", current=3200.0, change_pct=0.6),
                 ],
+                statistics_verification={"status": "verified", "session_date": "2026-03-18", "quote_date": "2026-03-18",
+                                         "source": "sina", "backup_source": "tushare"},
                 up_count=1200,
                 down_count=900,
                 flat_count=60,

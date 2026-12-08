@@ -70,7 +70,7 @@ from .base import (
 from .realtime_types import (
     UnifiedRealtimeQuote, RealtimeSource,
     get_realtime_circuit_breaker,
-    safe_float, safe_int, provider_session_metadata  # 使用统一的类型转换函数
+    safe_float, safe_int, provider_session_metadata, market_stats_metadata  # 使用统一的类型转换函数
 )
 
 
@@ -1171,9 +1171,10 @@ class EfinanceFetcher(BaseFetcher):
                 with _realtime_cache_lock:
                     _realtime_cache['data'] = df
                     _realtime_cache['timestamp'] = current_time
-                return stats
+                return {**stats, **market_stats_metadata(df.to_dict("records"), source="eastmoney")}
 
-            return self._calc_market_stats(df)
+            stats = self._calc_market_stats(df)
+            return {**stats, **market_stats_metadata(df.to_dict("records"), source="eastmoney")} if stats else None
         except Exception as e:
             logger.error(
                 "[MarketStats] component=market_stats provider=EfinanceFetcher "

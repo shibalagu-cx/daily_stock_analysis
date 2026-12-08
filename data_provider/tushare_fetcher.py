@@ -35,7 +35,7 @@ from tenacity import (
 )
 
 from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS,is_bse_code, is_st_stock, is_kc_cy_stock, normalize_stock_code, _is_hk_market
-from .realtime_types import UnifiedRealtimeQuote, ChipDistribution, provider_session_metadata
+from .realtime_types import UnifiedRealtimeQuote, ChipDistribution, provider_session_metadata, market_stats_metadata
 from src.config import get_config
 from src.core.trading_calendar import get_effective_trading_date
 import os
@@ -1296,9 +1296,11 @@ class TushareFetcher(BaseFetcher):
                 if self.is_api_denied("rt_k"):
                     return None
                 try:
-                    df = self._call_api_with_rate_limit("rt_k", ts_code='3*.SZ,6*.SH,0*.SZ,92*.BJ')
+                    df = self._call_api_with_rate_limit("rt_k", ts_code='3*.SZ,6*.SH,0*.SZ,92*.BJ',
+                        fields="ts_code,name,close,pre_close,amount,trade_time")
                     if df is not None and not df.empty:
-                        return self._calc_market_stats(df)
+                        stats = self._calc_market_stats(df)
+                        return {**stats, **market_stats_metadata(df.to_dict("records"), source="tushare")} if stats else None
                 except TusharePermissionError:
                     return None
                 except Exception as e:
@@ -1346,7 +1348,8 @@ class TushareFetcher(BaseFetcher):
                             for val, raw in zip(numeric_amounts, df['amount'])
                         ]
 
-                    return self._calc_market_stats(df)
+                    stats = self._calc_market_stats(df)
+                    return {**stats, **market_stats_metadata(df.to_dict("records"), source="tushare", snapshot_kind="daily_close")} if stats else None
                 except TusharePermissionError:
                     return None
                 except Exception as e:

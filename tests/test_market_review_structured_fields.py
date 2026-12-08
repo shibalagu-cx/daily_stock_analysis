@@ -77,6 +77,8 @@ def _make_analyzer(region="cn", profile=None, report_text="复盘报告"):
 def _cn_overview(**overrides):
     base = dict(
         date="2026-06-05",
+        statistics_verification={"status": "verified", "session_date": "2026-06-05", "quote_date": "2026-06-05",
+                                 "source": "sina", "backup_source": "tushare"},
         indices=[
             MarketIndex(code="000001", name="上证指数", current=3372.4, change_pct=0.9,
                         quality_verification={"status": "verified"}),
@@ -91,6 +93,8 @@ def _cn_overview(**overrides):
         total_amount=11400.0,
     )
     base.update(overrides)
+    if "statistics_verification" not in overrides:
+        base["statistics_verification"].update(session_date=base["date"], quote_date=base["date"])
     return MarketOverview(**base)
 
 

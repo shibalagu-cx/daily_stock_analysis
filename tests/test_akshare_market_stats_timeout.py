@@ -54,6 +54,8 @@ def test_market_stats_eastmoney_call_uses_timeout_wrapper(monkeypatch) -> None:
 
     assert calls == [(eastmoney_api, 7, "ak.stock_zh_a_spot_em")]
     assert stats == {
+        "source": "eastmoney",
+        "snapshot_kind": "realtime",
         "up_count": 1,
         "down_count": 1,
         "flat_count": 0,

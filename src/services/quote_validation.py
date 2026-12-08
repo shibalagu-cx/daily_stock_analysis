@@ -1,5 +1,6 @@
 """Deterministic quote checks; receipt time never proves a trading session."""
 import math
+from copy import deepcopy
 from datetime import datetime, timedelta
 
 
@@ -128,11 +129,48 @@ def compare_quotes(primary, secondary, primary_quality, secondary_quality):
     return result
 
 
+MARKET_STATS_FIELDS = ("up_count", "down_count", "limit_up_count", "limit_down_count", "total_amount")
+
+
+def assess_market_stats(stats, *, session_date, now, session_close=None):
+    """Apply the quote session contract to an aggregate, without inventing prices."""
+    from types import SimpleNamespace
+    from data_provider.realtime_types import quote_source_identity
+    quality = assess_quote(SimpleNamespace(**stats), session_date=session_date, now=now,
+                           session_close=session_close, max_age_seconds=600, require_timestamp=True)
+    quality["issues"] = [issue for issue in quality["issues"]
+                         if issue not in {"missing_or_invalid_price", "missing_change_pct"}]
+    quality["source"] = quote_source_identity(SimpleNamespace(upstream_source=stats.get("source")))
+    if not quality["source"]:
+        quality["issues"].append("missing_provider_source")
+    values = [number(stats.get(key)) for key in MARKET_STATS_FIELDS]
+    if (any(v is None or v < 0 for v in values) or any(v != int(v) for v in values[:-1] if v is not None)
+            or not values[-1] or sum(v or 0 for v in values[:2]) <= 0):
+        quality["issues"].append("incomplete_market_statistics")
+    return quality
+
+
+def compare_market_stats(primary, backup, quality, backup_quality):
+    """Require independent, same-session aggregates with bounded disagreement."""
+    result = deepcopy(quality)
+    if (quality["issues"] or backup_quality["issues"] or not quality.get("source")
+            or quality.get("source") == backup_quality.get("source")):
+        return result
+    for key in MARKET_STATS_FIELDS:
+        a, b = number(primary.get(key)), number(backup.get(key))
+        tolerance = max(2, max(a, b) * 0.05) if key != "total_amount" else max(a, b) * 0.03
+        if abs(a - b) > tolerance:
+            result["issues"].append("backup_source_disagreement")
+            return result
+    result.update(status="verified", backup_source=backup_quality["source"])
+    return result
+
+
 def guard_unverified_result(result, quote):
     """Enforce public output restrictions after model and strategy adjustments."""
     quality = getattr(quote, "quality_verification", None) or {"status": "unverified"}
     dashboard = getattr(result, "dashboard", None)
-    dashboard = dashboard if isinstance(dashboard, dict) else {}
+    dashboard = deepcopy(dashboard) if isinstance(dashboard, dict) else {}
     result.dashboard = dashboard
     dashboard["quote_validation"] = dict(quality)
     if quality.get("status") == "verified":
@@ -148,7 +186,16 @@ def guard_unverified_result(result, quote):
     result.action_label = result.operation_advice
     result.buy_reason = reason
     result.analysis_summary = reason
-    result.risk_warning = reason + " " + str(getattr(result, "risk_warning", "") or "")
+    result.risk_warning = reason
+    result.trend_prediction = "Sideways" if english else "震荡"
+    # These model narratives can contain allocations/entry instructions too.
+    # Keep raw_response as the internal, unmodified model evidence.
+    for field in ("trend_analysis", "short_term_outlook", "medium_term_outlook", "technical_analysis",
+                  "ma_analysis", "volume_analysis", "pattern_analysis", "key_points", "agent_disagreement_explanation"):
+        if hasattr(result, field):
+            setattr(result, field, "")
+    dashboard["strategy_synthesis"] = {}
+    dashboard.pop("agent_disagreement_explanation", None)
     dashboard["sentiment_score"] = 50
     core = dashboard.get("core_conclusion")
     if not isinstance(core, dict):
@@ -161,5 +208,15 @@ def guard_unverified_result(result, quote):
         dashboard["battle_plan"] = battle
     battle["sniper_points"] = {}
     battle["position_strategy"] = {}
+    battle["action_checklist"] = []
     if isinstance(dashboard.get("phase_decision"), dict):
-        dashboard["phase_decision"].update(action="watch", confidence="low", confidence_reason=reason)
+        phase_context = dashboard["phase_decision"].get("phase_context", {})
+        dashboard["phase_decision"] = {
+            "phase_context": phase_context,
+            "action_window": "Await verification" if english else "等待行情验证",
+            "immediate_action": reason,
+            "watch_conditions": [],
+            "next_check_time": "After quote verification" if english else "行情验证完成后重新分析",
+            "confidence_reason": reason,
+            "data_limitations": [reason],
+        }
