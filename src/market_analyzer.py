@@ -1000,7 +1000,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             return self._with_tw_index_coverage(self._generate_template_review(overview, news), overview)
 
         # 构建 Prompt
-        prompt = self._phase_report_text(self._build_review_prompt(overview, news))
+        prompt = self._phase_report_text(self._build_review_prompt(overview, news), report_date=overview.date)
 
         logger.info("[Market] %s action=generate_review status=start", self._log_context())
         # Use public analyzer APIs so diagnostics reflect the actual execution backend.
@@ -2753,7 +2753,11 @@ Market conditions can change quickly. The data above is for reference only and d
     def _review_phase(self):
         return build_market_phase_context(market=self.region, current_time=get_market_now(self.region))
 
-    def _phase_report_text(self, text):
+    def _phase_report_text(self, text, *, report_date=None):
+        # Historical reviews keep their original narrative. The runner's
+        # current pre-market clock does not describe a past trading session.
+        if report_date is not None and str(report_date)[:10] != get_market_now(self.region).date().isoformat():
+            return text
         phase = self._review_phase().phase
         if phase in {"intraday", "lunch_break", "closing_auction"}:
             return text.replace("大盘复盘", "盘中观察").replace("Market Recap", "Intraday Observation")
@@ -2781,11 +2785,11 @@ Market conditions can change quickly. The data above is for reference only and d
     def _review_inputs_verified(self, overview):
         if not self._quotes_verified(overview):
             return False
-        if self.profile.has_market_stats:
+        if getattr(self, "region", "cn") == "cn" and self.profile.has_market_stats:
             # Verified indices alone cannot stand in for absent breadth/turnover.
             values = [number(getattr(overview, key)) for key in (
-                "up_count", "down_count", "flat_count", "limit_up_count", "limit_down_count")]
-            if any(v is None or v < 0 for v in values) or sum(values[:3]) <= 0:
+                "up_count", "down_count", "limit_up_count", "limit_down_count")]
+            if any(v is None or v < 0 for v in values) or sum(values[:2]) <= 0:
                 return False
             amount = number(overview.total_amount)
             if amount is None or amount <= 0:
@@ -2830,7 +2834,7 @@ Market conditions can change quickly. The data above is for reference only and d
         if any(getattr(overview, key) is not None for key in ("up_count", "down_count", "total_amount")):
             stats = ("Some breadth/turnover fields were obtained; completeness and session verification are not established."
                      if english else "已取得部分市场宽度或成交额字段，但本轮完整性、交易日或交叉验证尚不充分，暂不据此判断资金与情绪。")
-        heading = f"## {overview.date} {self._get_market_scope_name()} {title}" if premarket else self._phase_report_text(self._get_review_title(overview.date)) + (" · Unverified data" if english else " · 数据未验证")
+        heading = f"## {overview.date} {self._get_market_scope_name()} {title}" if premarket else self._phase_report_text(self._get_review_title(overview.date), report_date=overview.date) + (" · Unverified data" if english else " · 数据未验证")
         rows = [heading, "", "### 1. Market Summary" if english else "### 一、盘面总览", notice,
                 f"{'Reference session' if english else '参考交易日'}: {target}", ""]
         if premarket:
@@ -2871,7 +2875,7 @@ Market conditions can change quickly. The data above is for reference only and d
         self._normalize_overview(overview)
         verified = self._review_inputs_verified(overview)
         if verified:
-            report = self._phase_report_text(self.generate_market_review(overview, news))
+            report = self._phase_report_text(self.generate_market_review(overview, news), report_date=overview.date)
             report, llm_structured = self._extract_structured_market_review_appendix(report)
             if not (report or "").strip():
                 report = self._generate_template_review(overview, news)

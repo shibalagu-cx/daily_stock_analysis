@@ -315,3 +315,23 @@ def test_persisted_intelligence_cannot_reintroduce_store_or_prediction_pages():
         service.return_value.list_items.return_value = {"items": items}
         result = value._merge_persisted_market_intelligence([])
     assert [item["title"] for item in result] == ["监管部门发布信息披露新规"]
+
+
+@pytest.mark.parametrize("region", ["cn", "tw"])
+def test_historical_review_is_not_rewritten_by_the_runners_current_premarket_clock(region):
+    value = market_analyzer()
+    value.region, value.profile = region, get_profile(region)
+    morning = NOW.replace(hour=8)
+    text = "2026-06-05 大盘复盘\n明日交易计划：等待确认。"
+    with patch("src.market_analyzer.get_market_now", return_value=morning):
+        assert value._phase_report_text(text, report_date="2026-06-05") == text
+
+
+@pytest.mark.parametrize("region", ["cn", "tw"])
+def test_current_session_still_uses_premarket_observation_language(region):
+    value = market_analyzer()
+    value.region, value.profile = region, get_profile(region)
+    morning = NOW.replace(hour=8)
+    with patch("src.market_analyzer.get_market_now", return_value=morning):
+        text = value._phase_report_text("大盘复盘\n明日交易计划", report_date="2026-12-07")
+    assert "盘前观察" in text and "今日开盘观察计划" in text

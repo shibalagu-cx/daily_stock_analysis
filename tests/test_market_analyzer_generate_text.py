@@ -4740,6 +4740,7 @@ Index text.
             down_count=400 if region == "cn" else 0,
             limit_up_count=30 if region == "cn" else 0,
             limit_down_count=10 if region == "cn" else 0,
+            total_amount=10000 if region == "cn" else None,
         )
 
         snapshot = ma.build_market_light_snapshot(overview)
