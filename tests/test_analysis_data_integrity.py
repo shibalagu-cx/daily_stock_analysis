@@ -178,6 +178,9 @@ def test_unverified_market_indices_cannot_create_bullish_score():
         scores = analyzer._build_market_light_scores(overview)
         assert scores["score"] == 50 and scores["data_quality"] == "partial"
         overview.indices[0].quality_verification = {"status": "verified"}
+        assert analyzer._build_market_light_scores(overview)["score"] == 50
+        overview.flat_count = 0
+        overview.total_amount = 10000
         assert analyzer._build_market_light_scores(overview)["score"] > 70
 
 

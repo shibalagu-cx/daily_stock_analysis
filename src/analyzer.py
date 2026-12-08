@@ -827,6 +827,25 @@ def _filter_conflicting_trend_items(items: List[str], conflict_hints: Tuple[str,
     return [item for item in items if not _contains_trend_hint(item, conflict_hints)]
 
 
+def _ma5_bias_warning(value: Any, language: str = "zh", *, legacy: bool = True) -> str:
+    """Keep above-MA chasing risk distinct from below-MA downside deviation."""
+    english = normalize_report_language(language) in ("en", "ko")
+    bias = _safe_float(value, default=math.nan)
+    if not math.isfinite(bias):
+        return "Bias data unavailable; cannot assess." if english else "乖离率数据缺失，无法判断。"
+    if bias < 0:
+        if bias <= -5:
+            return ("⚠️ More than 5% below MA5; downside/breakdown risk, not chasing risk. Do not bottom-fish blindly."
+                    if english else "⚠️ 价格低于MA5且负乖离达到或超过5%；关注下跌、破位风险，不属于追高，勿盲目抄底。")
+        return ("Below MA5; support needs confirmation, not chasing risk or a confirmed buy point."
+                if english else "价格低于MA5，需确认支撑；不属于追高，也不代表已确认买点。")
+    if bias >= 5:
+        return ("🚨 At or above 5%, do not chase!" if english else "🚨 达到或超过5%，严禁追高！") if legacy else (
+            "🚨 Positive deviation; carefully assess chasing risk." if english else "🚨 正乖离较大，需谨慎评估追高风险。")
+    return ("✅ Safe range" if english else "✅ 安全范围") if legacy else (
+        "Position relatively controlled" if english else "位置相对可控")
+
+
 def _sanitize_trend_analysis_for_prompt(
     trend: Any,
     *,
@@ -839,6 +858,14 @@ def _sanitize_trend_analysis_for_prompt(
     signal_reasons = _normalize_prompt_reason_items(trend_dict.get("signal_reasons"))
     risk_factors = _normalize_prompt_reason_items(trend_dict.get("risk_factors"))
     prompt_notes: List[str] = []
+    parsed_bias = _safe_float(trend_dict.get("bias_ma5"), default=math.nan)
+    if math.isfinite(parsed_bias) and parsed_bias < 0:
+        prompt_notes.append(
+            "MA5 bias is signed and negative: price is below MA5. In conclusions, checklists and position advice, "
+            "describe downside/support risk; never call this overextension above MA5 or a safe confirmed entry."
+            if english else "MA5乖离率是带符号的负数，表示价格低于MA5。结论、检查清单和持仓建议须描述下跌偏离及支撑风险，"
+            "不得把负数取绝对值后解释为追高，也不得仅据负乖离判定安全或确认买点。"
+        )
     trend_direction = _infer_trend_direction(trend_dict)
 
     if trend_direction == "bearish":
@@ -1048,6 +1075,27 @@ def fill_price_position_if_needed(
                 computed["current_price"] = rq.get("price")
 
         filled = False
+        bias = _safe_float(computed.get("bias_ma5"), default=math.nan)
+        if math.isfinite(bias):
+            # Both classic and Agent paths call this function. Runtime-derived
+            # signs/status take precedence over a contradictory model label.
+            language = getattr(result, "report_language", "zh")
+            english = normalize_report_language(language) in ("en", "ko")
+            description = _ma5_bias_warning(bias, language, legacy=False)
+            level = ("Danger" if english else "危险") if abs(bias) >= 5 else (
+                ("Caution" if english else "警戒") if bias < 0 else ("Safe" if english else "安全"))
+            if pp.get("bias_ma5") != bias or pp.get("bias_status") != level or pp.get("bias_description") != description:
+                pp.update(bias_ma5=bias, bias_status=level, bias_description=description)
+                filled = True
+            battle = dash.get("battle_plan")
+            checklist = battle.get("action_checklist") if isinstance(battle, dict) else None
+            if bias < 0 and isinstance(checklist, list):
+                for index, item in enumerate(checklist):
+                    if not isinstance(item, str) or not re.search(r"乖离|bias|MA5", item, re.I):
+                        continue
+                    negated = re.search(r"(?:不属于|不是|并非).{0,8}追高|not.{0,8}chasing", item, re.I)
+                    if not negated and re.search(r"严禁追高|追高风险|do not chase|safe range|安全范围", item, re.I):
+                        checklist[index] = ("⚠️ MA5 bias: " if english else "⚠️ 检查项2：乖离率——") + description
         for k in _PRICE_POS_KEYS:
             if _is_value_placeholder(pp.get(k)) and not _is_value_placeholder(computed.get(k)):
                 pp[k] = computed[k]
@@ -5068,6 +5116,11 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 language=report_language,
             )
             consistency_notes = trend.get('prompt_consistency_notes', [])
+            bias_warning = _ma5_bias_warning(trend.get('bias_ma5'), report_language, legacy=use_legacy_default_prompt)
+            bias_text = {}
+            for key in ("bias_ma5", "bias_ma10"):
+                value = _safe_float(trend.get(key), default=math.nan)
+                bias_text[key] = f"{value:+.2f}%" if math.isfinite(value) else "N/A"
             if english:
                 signal_reasons = trend.get('signal_reasons')
                 risk_factors = trend.get('risk_factors')
@@ -5076,19 +5129,11 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 )
                 risk_factors_text = chr(10).join('- ' + r for r in risk_factors) if risk_factors else '- None'
                 if use_legacy_default_prompt:
-                    bias_warning = (
-                        "🚨 Above 5%, do not chase!" if trend.get('bias_ma5', 0) > 5 else "✅ Safe range"
-                    )
                     trend_title = "Trend Analysis Pre-judgment (based on trading principles)"
                     alignment_note = "MA5>MA10>MA20 is bullish"
                     bias_label = "Bias"
                     reasons_label = "Buy reasons"
                 else:
-                    bias_warning = (
-                        "🚨 Large deviation, carefully assess chasing risk"
-                        if trend.get('bias_ma5', 0) > 5
-                        else "✅ Position relatively controlled"
-                    )
                     trend_title = "Technical and Structure Analysis (reference for the active skills)"
                     alignment_note = "Judge structure strength with the active skills"
                     bias_label = "Price Position"
@@ -5100,8 +5145,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | Trend Status | {trend.get('trend_status', unknown_text)} | |
 | MA Alignment | {trend.get('ma_alignment', unknown_text)} | {alignment_note} |
 | Trend Strength | {trend.get('trend_strength', 0)}/100 | |
-| **{bias_label} (MA5)** | **{trend.get('bias_ma5', 0):+.2f}%** | {bias_warning} |
-| {bias_label} (MA10) | {trend.get('bias_ma10', 0):+.2f}% | |
+| **{bias_label} (MA5)** | **{bias_text['bias_ma5']}** | {bias_warning} |
+| {bias_label} (MA10) | {bias_text['bias_ma10']} | |
 | Volume Status | {trend.get('volume_status', unknown_text)} | {trend.get('volume_trend', '')} |
 | System Signal | {trend.get('buy_signal', unknown_text)} | |
 | System Score | {trend.get('signal_score', 0)}/100 | |
@@ -5120,7 +5165,6 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 {chr(10).join('- ' + note for note in consistency_notes)}
 """
             elif use_legacy_default_prompt:
-                bias_warning = "🚨 超过5%，严禁追高！" if trend.get('bias_ma5', 0) > 5 else "✅ 安全范围"
                 prompt += f"""
 ### 趋势分析预判（基于交易理念）
 | 指标 | 数值 | 判定 |
@@ -5128,8 +5172,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 趋势状态 | {trend.get('trend_status', unknown_text)} | |
 | 均线排列 | {trend.get('ma_alignment', unknown_text)} | MA5>MA10>MA20为多头 |
 | 趋势强度 | {trend.get('trend_strength', 0)}/100 | |
-| **乖离率(MA5)** | **{trend.get('bias_ma5', 0):+.2f}%** | {bias_warning} |
-| 乖离率(MA10) | {trend.get('bias_ma10', 0):+.2f}% | |
+| **乖离率(MA5)** | **{bias_text['bias_ma5']}** | {bias_warning} |
+| 乖离率(MA10) | {bias_text['bias_ma10']} | |
 | 量能状态 | {trend.get('volume_status', unknown_text)} | {trend.get('volume_trend', '')} |
 | 系统信号 | {trend.get('buy_signal', unknown_text)} | |
 | 系统评分 | {trend.get('signal_score', 0)}/100 | |
@@ -5148,11 +5192,6 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 {chr(10).join('- ' + note for note in consistency_notes)}
 """
             else:
-                bias_warning = (
-                    "🚨 偏离较大，需谨慎评估追高风险"
-                    if trend.get('bias_ma5', 0) > 5
-                    else "✅ 位置相对可控"
-                )
                 prompt += f"""
 ### 技术与结构分析（供激活技能判断参考）
 | 指标 | 数值 | 说明 |
@@ -5160,8 +5199,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 趋势状态 | {trend.get('trend_status', unknown_text)} | |
 | 均线排列 | {trend.get('ma_alignment', unknown_text)} | 结合激活技能判断结构强弱 |
 | 趋势强度 | {trend.get('trend_strength', 0)}/100 | |
-| **价格位置(MA5)** | **{trend.get('bias_ma5', 0):+.2f}%** | {bias_warning} |
-| 价格位置(MA10) | {trend.get('bias_ma10', 0):+.2f}% | |
+| **价格位置(MA5)** | **{bias_text['bias_ma5']}** | {bias_warning} |
+| 价格位置(MA10) | {bias_text['bias_ma10']} | |
 | 量能状态 | {trend.get('volume_status', unknown_text)} | {trend.get('volume_trend', '')} |
 | 系统信号 | {trend.get('buy_signal', unknown_text)} | |
 | 系统评分 | {trend.get('signal_score', 0)}/100 | |

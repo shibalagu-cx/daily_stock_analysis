@@ -3096,6 +3096,12 @@ class SearchService:
         """Detect app/download/listing pages without relying on a domain blocklist."""
         content_text = " ".join(filter(None, [item.title, item.snippet])).lower()
         parsed_url = urlparse(item.url or "")
+        host = (parsed_url.hostname or "").lower()
+        # Listing/recommendation pages remain listings even when the search
+        # snippet omits ratings, file size and download buttons.
+        if ((host == "apps.apple.com" and "/app/" in parsed_url.path.lower())
+                or (host == "play.google.com" and "/store/apps/" in parsed_url.path.lower())):
+            return True
         url_surface = unquote(
             " ".join(filter(None, [parsed_url.netloc, parsed_url.path, parsed_url.query]))
         ).lower()
@@ -3575,7 +3581,9 @@ class SearchService:
             if dimension:
                 title = item.title or ""
                 garbled = "\ufffd" in title or (not re.search(r"[\u4e00-\u9fff]", title) and len(re.findall(r"[\u0100-\u052f]", title)) >= 3)
-                secondary_ai = bool(re.search(r"AI\s*分析.*目标价|AI\s+analysis.*target", title, re.I))
+                secondary_ai = bool(re.search(
+                    r"AI\s*分析.*目标价|AI\s+analysis.*target|目标价是多少|目标价区间.*测算逻辑|股价.*能否(?:达到|涨到)",
+                    title, re.I))
                 old_year = re.search(r"(?<!\d)(20\d{2})(?!\d)", title)
                 old_undated = not item.published_date and old_year and int(old_year.group(1)) < (datetime.now().date() - timedelta(days=cls.ANALYTICAL_INTEL_LOOKBACK_DAYS)).year
                 # Research archives often encode YYMMDD between separators.
@@ -3590,7 +3598,9 @@ class SearchService:
                         except ValueError:
                             pass
                 market_noise = dimension == "market_news" and bool(re.search(
-                    r"最简单的办法|叩富问财|新股民关心.*老股民|彻底不装了|狂抛|股池|稳赚|翻倍秘诀|大涨是假象|下午.*变脸|how to (?:buy|read|trade) stocks|stock market for beginners",
+                    r"最简单的办法|叩富问财|新股民关心.*老股民|彻底不装了|狂抛|股池|稳赚|翻倍秘诀|大涨是假象|下午.*变脸|"
+                    r"(?:明天|明日|下周).{0,28}(?:有望爆发|必涨|暴涨)|资金早已提前进场|"
+                    r"how to (?:buy|read|trade) stocks|stock market for beginners",
                     title + " " + (item.source or ""), re.I))
                 foreign_codes = set(re.findall(r"(?<!\d)(?:00|30|60|68|83|87)\d{4}(?!\d)", title)) - {stock_code}
                 company_dimension = dimension in {"latest_news", "announcements", "risk_check"} and not cls.is_index_or_etf(stock_code, stock_name)
@@ -4714,7 +4724,7 @@ class SearchService:
         Args:
             stock_code: 股票代码
             stock_name: 股票名称
-            max_searches: 最大搜索次数
+            max_searches: 最大维度数；严格新闻维度过滤后为空时最多换一个备用引擎
             
         Returns:
             {维度名称: SearchResponse} 字典
@@ -4869,80 +4879,86 @@ class SearchService:
             if not available_providers:
                 break
             
-            provider = available_providers[provider_index % len(available_providers)]
+            provider_offset = provider_index % len(available_providers)
             provider_index += 1
-            
-            request_days = (
-                self.ANALYTICAL_INTEL_LOOKBACK_DAYS
-                if dim['name'] in self.ANALYTICAL_INTEL_DIMENSIONS
-                else search_days
-            )
-
-            logger.info(
-                "[IntelSearch] %s: using %s, request window: last %s day(s)",
-                dim['desc'],
-                provider.name,
-                request_days,
-            )
-
-            if isinstance(provider, TavilySearchProvider) and dim.get('tavily_topic'):
-                response = provider.search(
-                    dim['query'],
-                    max_results=provider_max_results,
-                    days=request_days,
-                    topic=dim['tavily_topic'],
+            ordered = available_providers[provider_offset:] + available_providers[:provider_offset]
+            # Preserve dimension coverage; retries are bounded to one alternate
+            # engine and only strict news dimensions may add that request.
+            attempts = ordered[:2] if dim['strict_freshness'] else ordered[:1]
+            request_days = (self.ANALYTICAL_INTEL_LOOKBACK_DAYS
+                            if dim['name'] in self.ANALYTICAL_INTEL_DIMENSIONS else search_days)
+            for attempt, provider in enumerate(attempts):
+                raise_if_stock_cancelled()
+                logger.info("[IntelSearch] %s: using %s, request window: last %s day(s), attempt=%s",
+                            dim['desc'], provider.name, request_days, attempt + 1)
+                try:
+                    if isinstance(provider, TavilySearchProvider) and dim.get('tavily_topic'):
+                        response = provider.search(
+                            dim['query'],
+                            max_results=provider_max_results,
+                            days=request_days,
+                            topic=dim['tavily_topic'],
+                        )
+                    else:
+                        response = provider.search(
+                            dim['query'],
+                            max_results=provider_max_results,
+                            days=request_days,
+                        )
+                except Exception as exc:
+                    raise_if_stock_cancelled()
+                    response = SearchResponse(query=dim['query'], results=[], provider=provider.name,
+                                              success=False, error_message=type(exc).__name__)
+                raise_if_stock_cancelled()
+                if dim['strict_freshness']:
+                    filtered_response = self._filter_news_response(
+                        response,
+                        search_days=search_days,
+                        max_results=provider_max_results,
+                        deduplicate=False,
+                        log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
+                    )
+                elif dim['name'] in self.ANALYTICAL_INTEL_DIMENSIONS:
+                    filtered_response = self._filter_news_response(
+                        response,
+                        search_days=self.ANALYTICAL_INTEL_LOOKBACK_DAYS,
+                        max_results=provider_max_results,
+                        keep_unknown=True,
+                        deduplicate=False,
+                        log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
+                    )
+                else:
+                    filtered_response = self._normalize_and_limit_response(
+                        response,
+                        max_results=provider_max_results,
+                        deduplicate=False,
+                    )
+                filtered_response = self._rank_news_response(
+                    filtered_response,
+                    stock_code=stock_code,
+                    stock_name=stock_name,
+                    prefer_chinese=self._should_prefer_chinese_news(stock_code, stock_name),
+                    max_results=len(filtered_response.results),
+                    log_scope=f"{stock_code}:{provider.name}:{dim['name']}:rank",
                 )
-            else:
-                response = provider.search(
-                    dim['query'],
-                    max_results=provider_max_results,
-                    days=request_days,
+                filtered_response = self._filter_ranked_news_for_context(
+                    filtered_response,
+                    log_scope=f"{stock_code}:{provider.name}:{dim['name']}:admission",
+                    stock_code=stock_code, stock_name=stock_name, dimension=dim['name'],
                 )
-            raise_if_stock_cancelled()
-            if dim['strict_freshness']:
-                filtered_response = self._filter_news_response(
-                    response,
-                    search_days=search_days,
+                filtered_response = self._deduplicate_news_response(
+                    filtered_response,
                     max_results=provider_max_results,
-                    deduplicate=False,
-                    log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
                 )
-            elif dim['name'] in self.ANALYTICAL_INTEL_DIMENSIONS:
-                filtered_response = self._filter_news_response(
-                    response,
-                    search_days=self.ANALYTICAL_INTEL_LOOKBACK_DAYS,
-                    max_results=provider_max_results,
-                    keep_unknown=True,
-                    deduplicate=False,
-                    log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
+                filtered_response = self._limit_search_response(
+                    filtered_response,
+                    max_results=target_per_dimension,
                 )
-            else:
-                filtered_response = self._normalize_and_limit_response(
-                    response,
-                    max_results=provider_max_results,
-                    deduplicate=False,
-                )
-            filtered_response = self._rank_news_response(
-                filtered_response,
-                stock_code=stock_code,
-                stock_name=stock_name,
-                prefer_chinese=self._should_prefer_chinese_news(stock_code, stock_name),
-                max_results=len(filtered_response.results),
-                log_scope=f"{stock_code}:{provider.name}:{dim['name']}:rank",
-            )
-            filtered_response = self._filter_ranked_news_for_context(
-                filtered_response,
-                log_scope=f"{stock_code}:{provider.name}:{dim['name']}:admission",
-                stock_code=stock_code, stock_name=stock_name, dimension=dim['name'],
-            )
-            filtered_response = self._deduplicate_news_response(
-                filtered_response,
-                max_results=provider_max_results,
-            )
-            filtered_response = self._limit_search_response(
-                filtered_response,
-                max_results=target_per_dimension,
-            )
+                if filtered_response.success and filtered_response.results:
+                    break
+                if attempt + 1 < len(attempts):
+                    logger.info("[IntelSearch] %s provider=%s empty_after_admission; trying alternate provider=%s",
+                                dim['desc'], provider.name, attempts[attempt + 1].name)
             results[dim['name']] = filtered_response
             search_count += 1
             

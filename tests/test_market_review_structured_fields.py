@@ -554,7 +554,7 @@ class TestIndexCommentMapping:
         assert "comment" not in payload["indices"][1]
 
     def test_quote_symbol_aliases_match_internal_codes(self):
-        overview = MarketOverview(
+        overview = _cn_overview(
             date="2026-06-05",
             indices=[
                 MarketIndex(quality_verification={"status": "verified"}, code="sh000001", name="上证指数", current=3372.4, change_pct=0.9),
@@ -584,7 +584,7 @@ class TestIndexCommentMapping:
         }
 
     def test_name_fallback_when_code_cannot_be_matched(self):
-        overview = MarketOverview(
+        overview = _cn_overview(
             date="2026-06-05",
             indices=[
                 MarketIndex(quality_verification={"status": "verified"}, code="SPX", name="标普500指数", current=5200.0, change_pct=0.6),
@@ -605,7 +605,7 @@ class TestIndexCommentMapping:
         assert payload["indices"][1]["comment"] == "科技股领涨"  # 名称精确匹配
 
     def test_ambiguous_name_fallback_attaches_nothing(self):
-        overview = MarketOverview(
+        overview = _cn_overview(
             date="2026-06-05",
             indices=[
                 MarketIndex(quality_verification={"status": "verified"}, code="sh000001", name="上证指数", current=3372.4, change_pct=0.9),
@@ -628,7 +628,7 @@ class TestIndexCommentMapping:
         深证成指走势；修复前 code 命中即返回，点评挂到上证指数行并随历史快照保存。
         docs/full-guide.md 承诺“匹配不唯一/冲突时不挂载”，冲突时不得绕过该逻辑。
         """
-        overview = MarketOverview(
+        overview = _cn_overview(
             date="2026-06-05",
             indices=[
                 MarketIndex(quality_verification={"status": "verified"}, code="sh000001", name="上证指数", current=3372.4, change_pct=0.9),
@@ -922,14 +922,9 @@ class TestBackwardCompatibility:
 
     def test_payload_without_llm_structured_has_no_new_top_level_keys(self):
         ma = _make_analyzer(report_text="复盘")
-        overview = _cn_overview(
-            up_count=0,
-            down_count=0,
-            flat_count=0,
-            limit_up_count=0,
-            limit_down_count=0,
-            total_amount=0.0,
-        )
+        # This mapping/optional-field contract uses complete market inputs.
+        # Missing breadth is covered by the neutral-quality regressions.
+        overview = _cn_overview()
 
         payload = ma.build_market_review_payload(
             overview,

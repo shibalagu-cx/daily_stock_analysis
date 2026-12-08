@@ -3608,7 +3608,7 @@ class DataFetcherManager:
         expected = {"000001", "399001", "399006", "000688", "000016", "000300"} if region == "cn" else set()
         candidates = {}
         source_names = {"TushareFetcher": "tushare", "AkshareFetcher": "sina", "EfinanceFetcher": "eastmoney",
-                        "TickFlowFetcher": "tickflow", "YfinanceFetcher": "yfinance"}
+                        "TickFlowFetcher": "tickflow", "YfinanceFetcher": "yfinance", "TencentFetcher": "tencent"}
         for provider, rows in batches:
             for row in rows:
                 if not isinstance(row, dict) or not row.get("code"):
@@ -3655,7 +3655,13 @@ class DataFetcherManager:
             tickflow_fetcher = self._get_tickflow_fetcher()
             if tickflow_fetcher is not None:
                 fetchers.append(tickflow_fetcher)
-        fetchers.extend(f for f in self._get_fetchers_snapshot() if f.name not in {v.name for v in fetchers})
+        remaining_fetchers = list(self._get_fetchers_snapshot())
+        if region == "cn":
+            # Spend the bounded budget on direct feeds before slow full-market
+            # requests; preserve all other providers and their relative order.
+            direct_order = {"TencentFetcher": 0, "AkshareFetcher": 1, "YfinanceFetcher": 2}
+            remaining_fetchers.sort(key=lambda f: direct_order.get(f.name, 3))
+        fetchers.extend(f for f in remaining_fetchers if f.name not in {v.name for v in fetchers})
         batches, result = [], []
         deadline = time.monotonic() + 12.0
         for fetcher in fetchers:

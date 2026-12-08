@@ -24,7 +24,7 @@ import pandas as pd
 from src.agent.provider_trace import resolved_model_provider_identity
 from src.config import get_config
 from src.report_language import normalize_report_language
-from src.search_service import SearchService, SearchResponse
+from src.search_service import SearchService, SearchResponse, SearchResult
 from src.core.market_profile import get_profile, MarketProfile
 from src.core.market_strategy import get_market_strategy_blueprint
 from src.core.trading_calendar import get_market_now, build_market_phase_context
@@ -1206,7 +1206,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         malformed appendix can never break report generation or old consumers.
         """
         self._normalize_overview(overview)
-        if not self._quotes_verified(overview):
+        if not self._review_inputs_verified(overview):
             report = self._generate_unverified_review(overview, news)
             llm_structured = None
             market_light_snapshot = None
@@ -1281,7 +1281,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             }
 
         self._apply_structured_market_review_fields(payload, overview, light, llm_structured)
-        verified = self._quotes_verified(overview)
+        verified = self._review_inputs_verified(overview)
         if not verified:
             payload["summary"] = {"temperature": 50, "market_status": "unverified", "position_advice": None,
                                   "core_conclusion": "Quote verification incomplete" if language == "en" else "行情验证未完成"}
@@ -1929,6 +1929,9 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         scores = self._build_market_light_scores(overview)
         score = int(scores["score"])
         temperature_label = str(scores["temperature_label"])
+        if not self._review_inputs_verified(overview):
+            score = 50
+            temperature_label = "Insufficient data" if self._get_review_language() == "en" else "数据不足"
         if score >= 60:
             status = "green"
         elif score >= 40:
@@ -1961,7 +1964,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             }
             reasons = self._build_market_light_reasons_zh(overview, score)
 
-        if not self._quotes_verified(overview):
+        if not self._review_inputs_verified(overview):
             reasons = ["Quote verification incomplete; neutral placeholder, not a market assessment." if self._get_review_language() == "en" else "行情验证未完成；中性占位分不代表市场强弱。"]
             guidance_map[status] = "Wait for verified data; no position sizing." if self._get_review_language() == "en" else "等待有效数据，不提供具体仓位。"
 
@@ -2231,9 +2234,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             data_quality = "partial"
 
         score = int(round(breadth_score * 0.45 + index_score * 0.35 + limit_score * 0.20))
-        quotes_verified = bool(overview.indices) and all(
-            (idx.quality_verification or {}).get("status") == "verified" for idx in overview.indices
-        )
+        quotes_verified = self._review_inputs_verified(overview)
         if not quotes_verified:
             score = 50
             data_quality = "partial" if index_available else "unavailable"
@@ -2598,7 +2599,7 @@ Output the report content directly, no extra commentary.
     
     def _generate_template_review(self, overview: MarketOverview, news: List) -> str:
         """使用模板生成复盘报告（无大模型时的备选方案）"""
-        if not self._quotes_verified(overview):
+        if not self._review_inputs_verified(overview):
             return self._generate_unverified_review(overview, news)
         template_language = self._get_template_review_language()
         mood_code = self.profile.mood_index_code
@@ -2777,6 +2778,20 @@ Market conditions can change quickly. The data above is for reference only and d
             for idx in overview.indices
         )
 
+    def _review_inputs_verified(self, overview):
+        if not self._quotes_verified(overview):
+            return False
+        if self.profile.has_market_stats:
+            # Verified indices alone cannot stand in for absent breadth/turnover.
+            values = [number(getattr(overview, key)) for key in (
+                "up_count", "down_count", "flat_count", "limit_up_count", "limit_down_count")]
+            if any(v is None or v < 0 for v in values) or sum(values[:3]) <= 0:
+                return False
+            amount = number(overview.total_amount)
+            if amount is None or amount <= 0:
+                return False
+        return True
+
     @staticmethod
     def _normalize_overview(overview):
         for idx in overview.indices:
@@ -2807,8 +2822,14 @@ Market conditions can change quickly. The data above is for reference only and d
         title = ("Pre-market observation" if premarket else "Market data status") if english else ("盘前观察" if premarket else "市场数据状态")
         notice = ("Important market quotes are unverified; neutral observation only, no position sizing."
                   if english else "重要市场行情尚未交叉验证；仅作中性观察，暂不提供具体仓位建议。")
+        if self._quotes_verified(overview):
+            notice = ("Index quotes passed verification, but critical breadth/turnover data is incomplete; no market score or position sizing."
+                      if english else "指数行情已通过交叉验证，但关键市场宽度或成交额数据不完整；暂不提供市场评分和具体仓位建议。")
         stats = ("Breadth and turnover: unavailable or not yet published; zero placeholders are not observations."
                  if english else "市场宽度、成交额：缺失或尚未形成；不将占位零值当作真实统计。")
+        if any(getattr(overview, key) is not None for key in ("up_count", "down_count", "total_amount")):
+            stats = ("Some breadth/turnover fields were obtained; completeness and session verification are not established."
+                     if english else "已取得部分市场宽度或成交额字段，但本轮完整性、交易日或交叉验证尚不充分，暂不据此判断资金与情绪。")
         heading = f"## {overview.date} {self._get_market_scope_name()} {title}" if premarket else self._phase_report_text(self._get_review_title(overview.date)) + (" · Unverified data" if english else " · 数据未验证")
         rows = [heading, "", "### 1. Market Summary" if english else "### 一、盘面总览", notice,
                 f"{'Reference session' if english else '参考交易日'}: {target}", ""]
@@ -2819,8 +2840,12 @@ Market conditions can change quickly. The data above is for reference only and d
         rows.extend(["", "### 2. Major Indices" if english else "### 二、指数结构",
                      self._build_indices_block(overview) or "N/A"])
         if self.profile.has_sector_rankings:
+            sector_notice = ("Sector rankings: unavailable or not verified." if english else "板块榜：缺失或尚未验证，暂不判定领涨与领跌。")
+            if overview.top_sectors or overview.bottom_sectors or overview.top_concepts or overview.bottom_concepts:
+                sector_notice = ("Sector rankings were obtained, but their session and independent verification remain unconfirmed; no leading-theme conclusion."
+                                 if english else "已取得板块榜，但其交易日及独立来源尚未完成核验；暂不据此确认领涨、领跌或市场主线。")
             rows.extend(["", "### 3. Sector Highlights" if english else "### 三、板块主线",
-                         "Sector rankings: unavailable or not verified." if english else "板块榜：缺失或尚未验证，暂不判定领涨与领跌。"])
+                         sector_notice])
         if self.profile.has_market_stats:
             rows.extend(["", "### 4. Breadth & Liquidity" if english else "### 四、资金与情绪", stats])
         valid_news = [item for item in news or [] if self._get_news_field(item, "url")]
@@ -2844,7 +2869,7 @@ Market conditions can change quickly. The data above is for reference only and d
 
         # Only verified session evidence may enter a directional model report.
         self._normalize_overview(overview)
-        verified = self._quotes_verified(overview)
+        verified = self._review_inputs_verified(overview)
         if verified:
             report = self._phase_report_text(self.generate_market_review(overview, news))
             report, llm_structured = self._extract_structured_market_review_appendix(report)
@@ -2853,7 +2878,7 @@ Market conditions can change quickly. The data above is for reference only and d
         else:
             report = self._generate_unverified_review(overview, news)
             llm_structured = None
-            logger.info("[Market] %s action=generate_review status=neutral reason=unverified_quotes", self._log_context())
+            logger.info("[Market] %s action=generate_review status=neutral reason=incomplete_or_unverified_market_inputs", self._log_context())
         snapshot = self.build_market_light_snapshot(overview) if self._supports_market_light() else None
         structured_payload = self.build_market_review_payload(
             overview,
@@ -2917,7 +2942,18 @@ Market conditions can change quickly. The data above is for reference only and d
             if merged_search_index < len(search_news):
                 merged_news.append(search_news[merged_search_index])
                 merged_search_index += 1
-        return merged_news
+        admitted = []
+        for item in merged_news:
+            candidate = item if isinstance(item, SearchResult) else SearchResult(
+                title=self._get_news_field(item, "title"), snippet=self._get_news_field(item, "snippet"),
+                url=self._get_news_field(item, "url"), source=self._get_news_field(item, "source"),
+                published_date=self._get_news_field(item, "published_date") or None)
+            response = SearchService._filter_ranked_news_for_context(
+                SearchResponse(query="market", results=[candidate], provider="market"),
+                log_scope="market:final_admission", dimension="market_news")
+            if response.results:
+                admitted.append(item)
+        return admitted
 
     def run_daily_review(self) -> str:
         """

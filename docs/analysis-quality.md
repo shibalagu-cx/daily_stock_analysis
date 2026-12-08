@@ -56,6 +56,20 @@ Tushare 官方文档列明 [财务指标](https://tushare.pro/document/2?doc_id=
 
 盘中仍校验时间戳与时效；盘后、周末、节假日和盘前，只有提供者时间达到最近有效交易日的交易所收盘时点（允许 60 秒发布误差），才可复用收盘快照。旧交易日或尚未收盘的快照不因“休市”而通过验证。两源必须同时满足同交易日、时效及价格一致性要求；未知日历或时间仍降级。日志记录交易日、底层来源及各备用源失败原因。
 
+### 盘后指数、新闻与乖离率补充修复
+
+A 股大盘的腾讯、 新浪数据复用个股行情的解码器，各用一次请求取得六个带交易所前缀的指数，保留提供者日期、时间、昨收和真实成交额；上证指数 `sh000001` 不会落到平安银行 `sz000001`。指数路由保留已配置 TickFlow 优先入口，随后优先尝试腾讯、 新浪和 Yahoo，再沿用其他提供者。原有共享 12 秒、单提供者最多 4 秒、超时请求隔离继续生效；直连接口设置 1 秒连接、2 秒读取超时。返回不完整、跨交易日、尚未达到收盘时点或两源不一致时，继续标记未验证。
+
+Yahoo 指数历史窗口由 `2d` 调整为 `5d`；不足两根有效日线时最多再查一次 `1mo`。只接受最新交易日一致的整份补查结果，不拼接旧窗口的昨收，不将重复、无效收盘价当作前一日。仍缺昨收时涨跌幅、振幅保持缺失；Yahoo 不提供的真实成交额也保持缺失，不用价格乘成交量估算。日志增加有效行数、最新/前一日及缺失字段，方便区分接口没返回和字段不全。
+
+应用商店详情、推荐页以及“明日必涨／板块有望爆发”式预测填充不作为市场新闻；目标价问答和明显二次 AI 稿不作为研究证据。相同准入规则也应用于合并后的本地资讯，防止被缓存重新带回报告。关于应用下载量、营收等正常经营事实的新闻继续保留。原始日期未知的分析背景仍标为未知，不补造日期。
+
+严格时效维度（个股最新消息、公告、普通股票风险排查）在完成日期、相关性、质量过滤后为空，或首个搜索引擎失败时，最多尝试一个备用引擎。`max_searches` 保留既有维度覆盖，6 个维度最多额外产生 3 次备用检索；单引擎超时和个股取消检查继续复用。正常有效结果不额外搜索，180 天分析背景不因为空无限换源。未找到可采信材料只代表本次覆盖有限，不能当作“已排除全部风险”。
+
+MA5 乖离率按带符号数处理。负值表示低于均线，关注支撑、下跌及破位风险；不会因取绝对值而解释为追高，也不将负乖离判为安全买点。中英文、普通分析和 Agent 公共后处理均使用同一分类，修正冲突的结构化状态及乖离率检查项，保留原始模型文本。缺失乖离率在提示词中显示 `N/A`。既有评分策略、AI 模型路由及其他检查项不变。
+
+六个指数即使已经交叉验证，关键市场宽度或成交额缺失时，也不进入方向性模型报告，市场评分保持中性占位并隐藏具体仓位。对已经取到但未验证的板块榜，报告明确说明“已取得、尚未核验”；不再统一描述成完全没有数据。接口权限不足和云端网络失败仍会导致降级，本次修复不保证每轮都能取得完整市场数据。
+
 ## 企业微信长报告
 
 `generate_wechat_dashboard` 和 `generate_single_stock_report` 保留完整业绩预期、新闻舆情、风险、催化、买入点、止损位、目标位及持仓建议，风险和催化列表也完整保留。传输按单只股票、章节、段落、换行或完整句子逐层分段，所有分页标记计入 UTF-8 字节预算。任一段失败会继续尝试其余段，最终返回失败状态。
@@ -137,6 +151,7 @@ python -m pytest tests/test_analysis_schedule_policy.py tests/test_analysis_data
 python -m pytest tests/test_quote_provider_validation.py tests/test_report_source_provenance.py
 python -m pytest tests/test_intraday_delivery_followups.py tests/test_premarket_quality_followups.py
 python -m pytest tests/test_analysis_schedule_recovery.py tests/test_analysis_schedule_policy.py
+python -m pytest tests/test_postclose_data_recovery.py
 python -m pytest tests/test_fundamental_context.py tests/test_fundamental_timeout_guard.py tests/test_fundamental_adapter.py tests/test_fundamental_adapter_contracts.py tests/test_chip_distribution_manager.py tests/test_search_news_freshness.py tests/test_notification_sender.py
 python scripts/generate_notification_actions_env_table.py --check
 ```
@@ -144,5 +159,9 @@ python scripts/generate_notification_actions_env_table.py --check
 Tests simulate providers and HTTP responses; no live AI request, real Token, or real webhook is used. Long Chinese text and attachment tests provide reproducible report evidence without sending acceptance messages to production groups.
 
 The GitHub-only recovery stays in the existing daily workflow: primary slots at 08:37/18:17 Beijing time, backups at 08:47/08:57 and 18:27/18:47 on weekdays. Backups preserve Monday/Tuesday-Friday news policies. Read-only run/step metadata plus the shared concurrency group prevent automatic replay once analysis or an operational alert has been attempted, including reruns and partial/uncertain deliveries. Setup failures before analysis may recover within the window. Incomplete GitHub API reads fail closed; ambiguous legacy titles require manual review.
+
+CN index recovery reuses the stock quote decoders in one Tencent batch and one Sina batch, preserving explicit exchange symbols, original timestamps and actual amounts. Configured TickFlow remains first; the direct feeds and Yahoo precede the slower fallback providers. The 12-second shared/4-second per-provider budget and quarantine remain; direct HTTP uses 1-second connect/2-second read timeouts. Yahoo uses `5d`, with at most one `1mo` recovery when the prior valid bar is missing; only an entire frame ending on the same latest session can replace the first result. Missing prior close, change or actual turnover stays missing. Index history logs include valid row count, dates and missing fields.
+
+Store listings, promotional market predictions and target-price Q&A are rejected before context admission, including after persisted-intelligence merging; legitimate business news about app metrics remains eligible. Empty or failed strict news dimensions try at most one alternate engine after all filters. Existing dimension coverage is preserved (up to three additional requests across six CN dimensions), with cancellation and provider timeouts unchanged. Valid primary results and analytical background do not cause unnecessary retries. Signed negative MA5 bias is described as downside/support risk, never as positive chasing or a confirmed safe entry; bilingual prompts and shared classic/Agent postprocessing agree while raw model text remains intact. Even verified indices cannot enable a directional review, high market score or position sizing while critical breadth/turnover fields are missing. Obtained but unverified sector rankings are identified explicitly. No new configuration, platform, credential or database migration is introduced.
 
 Start deadlines are 09:00 and 19:17; scheduled jobs have a 30-minute timeout. The window is rechecked after setup. Expired runs send an operational WeChat alert through the existing sender, stay failed, and never force a stale weekend analysis. GitHub supplies the cron but no original planned date, so multi-cycle delays cannot be dated exactly. Business verification distinguishes accepted pages, partial failures, unconfirmed delivery and legitimate market closures; manual dispatch behavior is preserved. Hard cancellation can prevent final alerts. The independent diagnostics workflow remains read-only and does not equate green checks with client receipt. No new Secrets, Variables or runtime Config settings are required. All schedules still depend on GitHub, and only take effect on the default branch after PR review/merge. Roll back through a revert PR, or disable the daily workflow temporarily to stop all its slots.
