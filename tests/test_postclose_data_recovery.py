@@ -357,6 +357,7 @@ def test_unverified_advice_is_consistent_across_all_public_report_blocks(rendere
         })
     original = copy.deepcopy(result.dashboard)
     dashboard_alias = result.dashboard
+    result.analysis_context_pack_overview = {"data_quality": {"limitations": ["daily_bars: missing"]}}
     guard_unverified_result(result, SimpleNamespace(quality_verification={"status": "unverified"}))
     config = Config(stock_list=[], report_language=language, report_renderer_enabled=renderer)
     with patch("src.notification.get_config", return_value=config), patch("src.services.report_renderer.get_config", return_value=config):
@@ -366,6 +367,7 @@ def test_unverified_advice_is_consistent_across_all_public_report_blocks(rendere
     assert all("80%" not in report and "99%" not in report for report in reports)
     assert result.dashboard["strategy_synthesis"] == {}
     assert result.dashboard["phase_decision"]["watch_conditions"] == []
+    assert "daily_bars: missing" in result.dashboard["phase_decision"]["data_limitations"]
     assert result.raw_response == "raw 80% advice" and dashboard_alias == original
     assert result.sentiment_score == 50 and result.action == "watch"
 

@@ -221,6 +221,10 @@ def guard_unverified_result(result, quote):
     battle["action_checklist"] = []
     if isinstance(dashboard.get("phase_decision"), dict):
         phase_context = dashboard["phase_decision"].get("phase_context", {})
+        overview = getattr(result, "analysis_context_pack_overview", None)
+        data_quality = overview.get("data_quality") if isinstance(overview, dict) else None
+        limitations = data_quality.get("limitations") if isinstance(data_quality, dict) else None
+        runtime_limitations = [item for item in limitations if isinstance(item, str)] if isinstance(limitations, list) else []
         dashboard["phase_decision"] = {
             "phase_context": phase_context,
             "action_window": "Await verification" if english else "等待行情验证",
@@ -228,5 +232,5 @@ def guard_unverified_result(result, quote):
             "watch_conditions": [],
             "next_check_time": "After quote verification" if english else "行情验证完成后重新分析",
             "confidence_reason": reason,
-            "data_limitations": [reason],
+            "data_limitations": list(dict.fromkeys([reason, *runtime_limitations])),
         }
