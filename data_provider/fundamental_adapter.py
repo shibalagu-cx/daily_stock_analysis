@@ -446,6 +446,8 @@ class AkshareFundamentalAdapter:
                     }
                     financial_report_payload = {
                         "report_date": report_date,
+                        "period_basis": "year_to_date" if fin_source == "stock_financial_abstract" else "unknown",
+                        "currency": "CNY",
                         "revenue": revenue,
                         "net_profit_parent": net_profit_parent,
                         "net_profit_deducted": _pick_financial_amount(row, ["扣非净利润", "扣除非经常性损益后的净利润"]),
@@ -454,8 +456,8 @@ class AkshareFundamentalAdapter:
                         "operating_cash_flow": operating_cash_flow,
                         "roe": roe,
                     }
-                    if any(v is not None for k, v in financial_report_payload.items() if k not in {"report_date", "source"}):
-                        financial_report_payload["field_sources"] = {k: fin_source for k, v in financial_report_payload.items() if v is not None and k not in {"report_date", "source"}}
+                    if any(v is not None for k, v in financial_report_payload.items() if k not in {"report_date", "source", "period_basis", "currency"}):
+                        financial_report_payload["field_sources"] = {k: fin_source for k, v in financial_report_payload.items() if v is not None and k not in {"report_date", "source", "period_basis", "currency"}}
                         financial_report_payload["missing_reasons"] = {
                             k: "provider_field_missing" for k, v in financial_report_payload.items() if v is None
                         }

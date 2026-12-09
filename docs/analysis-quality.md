@@ -188,3 +188,19 @@ Financial tables with explicit period columns but no eligible reported row retur
 A 股复盘才启用统计交易日交叉验证；港、美、日、韩、台市场保留原有统计调用契约，不套用 A 股日历或预算。Only CN reviews enable statistical session cross-checking; HK/US/JP/KR/TW callers retain their existing statistics contract and do not inherit the CN calendar.
 
 行情未验证时，系统上下文中的真实数据缺失说明仍保留；阶段动作不会沿用模型自由文本。已符合最终观望动作且通过结构校验的 Agent 事实审计链保留，与最终动作冲突的审计不作为公开结论。Runtime context data limitations survive quote downgrades; model-written phase instructions do not. Canonical Agent audit chains already ending in watch are retained, while conflicting/invalid audits cannot describe the public final action.
+
+### 手动 full 实测后的修正
+
+盘前/休市选择已完成日线时，保留同一交易日、已到收盘且价格/涨跌幅一致的备用快照中的 PE、PB、量比和换手率。每个字段携带实际来源、日期和提供者时间；缺少证据、集合竞价、收盘前快照或跨日数据不补入。日线本身仍不伪造实时时间戳，价格交叉验证不代表估值字段也经过双源验证。补充字段未采用的原因会在报告中披露。
+
+AkShare 财务摘要明确标记年初至报告期末累计及 CNY；其他未证明的财报口径保持未知。微信与单股/完整报告共用结构化财务核验区，固定展示收入、归母/扣非净利、经营现金流、ROE、资产负债率、报告期、币种、来源及缺失原因，真实 0 与缺失分别显示。模型摘要不能替代该核验区。
+
+新闻准入排除财经首页、栏目页、股票代码/主营业务百科、通用自动估值页面及公司检索中的泛市场早报。检索日期与原始发布时间/文章 URL 日期冲突时不纳入；搜索标签不能刷新旧文。普通和 Agent 在保存结果前共用事件证据检查：利好/负面事件必须有窗口内同日期公司来源及对应事件依据；主营业务介绍、未检索到风险与无来源催化不充当事件。技术/估值风险保留，检索限制单独标记核验截至时间；原始模型响应不改写。市场复盘文章标为观点，不能冒充新增事实催化。
+
+Tushare 历史统计按已确认的 `trade_date` 获取全市场日线，不使用 `rt_k` 的股票通配符，也不重复远程查询已知交易日。达到单次 6000 行上限时至多追加一页，重复股票或仍达到分页上限时拒绝冒充完整统计。参考 [历史日线参数](https://tushare.pro/document/2?doc_id=27) 和 [实时日线参数](https://tushare.pro/document/2?doc_id=372)。共享 12 秒、单源 4 秒预算与独立来源核验不变；接口权限或网络故障仍可能使统计不可用。
+
+大盘降级报告继续展示已验证指数的客观涨跌计数、待核验原始板块榜、统计来源尝试及后续核验清单。指数计数不代表个股市场宽度，各指数成交额不相加冒充全市场成交额；数据不足时仍不生成市场评分或具体仓位。新代码的离线通过不代表线上数据源已恢复，需另行授权实测。
+
+After the manual full acceptance run, completed-session snapshots retain only same-session, closing-time supplements whose prices and changes agree. Each PE/PB/volume-ratio/turnover field keeps its own provenance; auction, undated and cross-session observations stay separate. Missing references are explained, and price verification does not imply double-checked valuations. The shared financial evidence block always exposes the structured core, period basis, currency, source and missing reasons; known cumulative AkShare statements are never described as a single quarter.
+
+Admission rejects landing pages, business primers, generic automated valuations, company-search market roundups and conflicting original/index dates. Both pipelines check dated company-event support before persistence; search limitations and technical observations remain distinct from news events, while raw model responses survive. Market commentary is labelled explicitly. Tushare historical breadth requests use the confirmed trade date without realtime wildcards or another calendar request, recover at most one extra page and reject duplicate/truncated coverage. Existing time budgets and independent-source requirements stay intact. Fallback reports preserve verified index facts and unverified ranking references, explain source failures and list follow-up checks, without inventing full-market turnover, scores or allocations. No new configuration, dependency, credential or migration is needed; no additional live call is implied by offline validation.

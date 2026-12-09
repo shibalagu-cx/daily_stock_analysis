@@ -41,6 +41,32 @@ def test_oversized_sentence_is_never_cut():
         chunk_content_by_sentences("超长且不可分割" * 1000 + "。", 4000)
 
 
+@pytest.mark.parametrize("renderer", [False, True])
+def test_four_stock_reports_keep_financial_provenance_and_balanced_markdown_across_pages(renderer):
+    results = []
+    for index in range(4):
+        result = AnalysisResult(code=f"60000{index}", name=f"样本{index}", sentiment_score=50,
+            trend_prediction="震荡", operation_advice="观望", dashboard={
+                "intelligence": {"earnings_outlook": "完整财务说明。" * 20,
+                    "risk_alerts": ["完整风险说明。" * 10]},
+                "quote_validation": {"supplementary_fields": {"pe_ratio": {
+                    "value": -10, "source": "fixture", "quote_date": "2026-12-08"}}}})
+        result.fundamental_context = {"earnings": {"data": {"financial_report": {
+            "report_date": "2026-09-30", "period_basis": "year_to_date", "source": "fixture",
+            "operating_cash_flow": 100000000, "roe": 2.44, "debt_to_assets": 35.31}}}}
+        results.append(result)
+    config = Config(stock_list=[], report_renderer_enabled=renderer)
+    with patch("src.notification.get_config", return_value=config), patch("src.services.report_renderer.get_config", return_value=config):
+        report = NotificationService().generate_wechat_dashboard(results)
+    pages = chunk_content_by_sentences(report, 4000)
+    assert len(pages) >= 2 and all(len(p.encode("utf-8")) <= 4000 for p in pages)
+    assert without_pages(pages) == report
+    assert report.count("经营现金流: 1.00亿") == 4 and report.count("年初至报告期末累计") == 4
+    assert report.count("PE: -10") == 4
+    assert all(p.count("**") % 2 == 0 for p in pages)
+    assert "&#xA;" not in report and "&#x20;" not in report
+
+
 def test_sender_cap_pagination_and_failure_isolation():
     transport = sender(wechat_max_bytes=9999)
     text = "完整中文长报告。" * 1000

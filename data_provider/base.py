@@ -2476,7 +2476,9 @@ class DataFetcherManager:
     def select_closed_session_quote(self, stock_code, live_quote, context, *, current_time=None):
         """Separate a completed analysis session from the current day's auction."""
         from src.core.trading_calendar import build_market_phase_context, get_market_for_stock, get_market_now
-        from src.services.quote_validation import closed_daily_quote
+        from src.services.quote_validation import closed_daily_quote, assess_quote, compare_quotes
+        from src.core.trading_calendar import _session_open_close_for_today
+        from .realtime_types import quote_source_identity
         phase = build_market_phase_context(market=get_market_for_stock(stock_code),
             current_time=get_market_now(get_market_for_stock(stock_code), current_time))
         if phase.phase not in {"premarket", "non_trading"}:
@@ -2486,7 +2488,29 @@ class DataFetcherManager:
             return live_quote
         # A live close from the same completed session is also independent evidence.
         if live_quote is not None:
-            closed._validation_candidates = [live_quote]
+            candidates = [live_quote, *(getattr(live_quote, "_validation_candidates", None) or [])]
+            now = get_market_now(get_market_for_stock(stock_code), current_time)
+            day = phase.effective_daily_bar_date
+            _, close = _session_open_close_for_today(get_market_for_stock(stock_code),
+                now.replace(year=day.year, month=day.month, day=day.day))
+            base_quality = assess_quote(closed, session_date=day.isoformat(), now=now, session_close=close)
+            for candidate in candidates:
+                quality = assess_quote(candidate, session_date=day.isoformat(), now=now,
+                    session_close=close, require_timestamp=True)
+                if quality["issues"]:
+                    continue
+                # Use the same price/change comparison as independent verification.
+                compared = compare_quotes(closed, candidate, base_quality, quality)
+                if "backup_source_disagreement" in compared["issues"]:
+                    continue
+                from copy import copy
+                clean = copy(candidate)
+                for field, evidence in (getattr(candidate, "field_sources", None) or {}).items():
+                    if (evidence.get("source") != quote_source_identity(candidate)
+                            or evidence.get("quote_date") != day.isoformat()):
+                        setattr(clean, field, None)
+                self._merge_quote_fields(closed, clean)
+            closed._validation_candidates = candidates
             closed.separate_live_observation = live_quote.to_dict()
         logger.info("Analysis snapshot stock=%s kind=daily_close session=%s source=%s", stock_code, closed.quote_date, closed.upstream_source)
         return closed
@@ -3028,6 +3052,11 @@ class DataFetcherManager:
                 val = getattr(secondary, f, None)
                 if val is not None:
                     setattr(primary, f, val)
+                    evidence = (getattr(secondary, "field_sources", None) or {}).get(f) or {
+                        "source": identity, "quote_date": secondary_date,
+                        "provider_timestamp": getattr(secondary, "provider_timestamp", None),
+                    }
+                    primary.field_sources = {**(getattr(primary, "field_sources", None) or {}), f: dict(evidence)}
                     filled.append(f)
         return filled
 
@@ -3785,7 +3814,10 @@ class DataFetcherManager:
             if not callable(method):
                 continue
             kwargs = {} if allow_cache else {"allow_cache": False}
-            data, error, elapsed = self._run_with_timeout(lambda m=method: m(**kwargs), min(4.0, remaining),
+            import inspect
+            if "session_date" in inspect.signature(method).parameters:
+                kwargs["session_date"] = session.isoformat()
+            data, error, elapsed = self._run_with_timeout(lambda m=method, k=kwargs: m(**k), min(4.0, remaining),
                 "market_statistics", quarantine_key=(provider.name, "market_statistics"))
             if not isinstance(data, dict) or not data:
                 attempts.append({"provider": provider.name, "issues": ["unavailable_or_timeout"]})
@@ -3805,7 +3837,8 @@ class DataFetcherManager:
                             **({"provider": provider.name} if include_provider else {})}
             candidates.append((data, quality, provider.name))
         if not candidates:
-            return {}
+            return {"quality_verification": {"status": "unverified", "session_date": session.isoformat(),
+                    "issues": ["all_market_statistics_sources_unavailable"], "attempts": attempts}}
         data, quality, provider_name = min(candidates, key=lambda item: len(item[1]["issues"]))
         quality = {**quality, "issues": list(quality["issues"])}
         if not quality["issues"]:

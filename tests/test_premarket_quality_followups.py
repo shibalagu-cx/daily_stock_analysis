@@ -25,6 +25,181 @@ TZ = ZoneInfo("Asia/Shanghai")
 NOW = datetime(2026, 12, 3, 9, 22, tzinfo=TZ)
 
 
+def closing_reference(**changes):
+    values = dict(code="603077", name="fixture", source=RealtimeSource.TENCENT,
+        quote_date="2026-12-02", provider_timestamp="2026-12-02T15:10:00+08:00",
+        price=101, pre_close=100, change_pct=1, open_price=100, high=102, low=99,
+        pe_ratio=-10, pb_ratio=0.86, volume_ratio=0.57, turnover_rate=1.2)
+    return UnifiedRealtimeQuote(**{**values, **changes})
+
+
+def test_closed_snapshot_retains_same_session_reference_fields_and_provenance():
+    manager = DataFetcherManager(fetchers=[])
+    live = closing_reference()
+    chosen = manager.select_closed_session_quote("603077", live, daily_context(), current_time=NOW)
+    assert chosen.pe_ratio == -10 and chosen.pb_ratio == 0.86 and chosen.volume_ratio == 0.57
+    assert chosen.provider_timestamp is None and chosen.quote_date == "2026-12-02"
+    assert chosen.to_dict()["field_sources"]["pe_ratio"] == {
+        "source": "tencent", "quote_date": "2026-12-02", "provider_timestamp": "2026-12-02T15:10:00+08:00"}
+    assert live.source == RealtimeSource.TENCENT and live.field_sources is None
+
+
+@pytest.mark.parametrize("changes", [
+    {"quote_date": "2026-12-03", "provider_timestamp": "2026-12-03T09:20:00+08:00"},
+    {"provider_timestamp": None}, {"provider_timestamp": "2026-12-02T14:57:00+08:00"},
+    {"price": 102}, {"change_pct": 2},
+])
+def test_closed_snapshot_rejects_auction_incomplete_or_disagreeing_supplements(changes):
+    manager = DataFetcherManager(fetchers=[])
+    chosen = manager.select_closed_session_quote("603077", closing_reference(**changes), daily_context(), current_time=NOW)
+    assert chosen.pe_ratio is None and chosen.volume_ratio is None
+
+
+def test_secondary_candidate_survives_a_primary_quote_without_date_evidence():
+    manager = DataFetcherManager(fetchers=[])
+    primary = closing_reference(quote_date=None, provider_timestamp=None, pe_ratio=None, pb_ratio=None)
+    primary._validation_candidates = [closing_reference()]
+    chosen = manager.select_closed_session_quote("603077", primary, daily_context(), current_time=NOW)
+    assert chosen.pe_ratio == -10 and chosen.field_sources["pe_ratio"]["source"] == "tencent"
+
+
+def test_supplement_with_foreign_field_provenance_cannot_inherit_primary_session():
+    manager = DataFetcherManager(fetchers=[])
+    live = closing_reference(field_sources={"pe_ratio": {"source": "eastmoney", "quote_date": "2026-12-01"}})
+    chosen = manager.select_closed_session_quote("603077", live, daily_context(), current_time=NOW)
+    assert chosen.pe_ratio is None and chosen.pb_ratio == 0.86
+
+
+@pytest.mark.parametrize("title,url,snippet,dimension", [
+    ("Yahoo Finance - Stock Market Live, Quotes, Business & Finance News", "https://finance.yahoo.com/", "", "market_news"),
+    ("财富号_东方财富网", "https://caifuhao.eastmoney.com/", "", "market_news"),
+    ("A股：不出意外，明天行情大概率这样走", "https://example.com/article", "", "market_news"),
+    ("东方新能股票代码002310，主营业务及最新股价一文看懂", "https://example.com/article", "", "latest_news"),
+    ("牛市早报：美联储加息板上钉钉，某股复牌", "https://example.com/article", "东方新能", "earnings"),
+    ("东方新能回购公告", "https://example.com/2018/12/02/article", "东方新能", "latest_news"),
+    ("东方新能回购公告", "https://example.com/article", "发布时间：2018-12-02 东方新能", "latest_news"),
+    ("东方新能深度分析 - 评级、估值与技术信号", "https://example.com/article", "", "market_analysis"),
+])
+def test_manual_run_fillers_and_conflicting_publication_dates_are_rejected(title, url, snippet, dimension):
+    item = SearchResult(title=title, url=url, snippet=snippet, source="fixture", published_date="2026-12-02",
+                        relevance_category="direct_company_news", relevance_score=100)
+    response = SearchResponse(query="offline", results=[item], provider="fixture")
+    result = SearchService._filter_ranked_news_for_context(response, log_scope="offline",
+        stock_code="market" if dimension == "market_news" else "002310", stock_name="东方新能", dimension=dimension)
+    assert result.results == []
+
+
+def test_company_news_guard_keeps_real_event_but_separates_search_absence_and_background():
+    import copy
+    from src.services.empty_news import guard_news_claims
+    dashboard = {"news_sources": [{"title": "样本公司回购股份公告", "snippet": "回购进展", "dimension": "announcements",
+        "published_date": "2026-12-02", "url": "https://example.com/article"}], "intelligence": {
+        "positive_catalysts": ["2026-12-02：样本公司公告回购进展。", "2026-12-02：主营业务介绍，并非新合同催化。"],
+        "risk_alerts": ["2026-12-02：搜索未发现减持处罚，不代表没有风险。", "2026-12-02：技术风险，价格低于MA20。",
+                        "2026-12-02：市场早报讨论其他公司处罚。"]},
+        "battle_plan": {"action_checklist": ["⚠️ 未见明确 dated 的重大利空"]}}
+    original = copy.deepcopy(dashboard)
+    result = SimpleNamespace(code="603077", name="样本公司", report_language="zh", dashboard=dashboard, raw_response="raw")
+    guard_news_claims(result, now=NOW)
+    assert result.dashboard["intelligence"]["positive_catalysts"] == ["2026-12-02：样本公司公告回购进展。"]
+    assert result.dashboard["intelligence"]["risk_alerts"] == ["2026-12-02：技术风险，价格低于MA20。"]
+    assert "截至 2026-12-03 09:22" in result.dashboard["news_verification_note"]
+    assert "dated" not in str(result.dashboard["battle_plan"])
+    assert dashboard == original and result.raw_response == "raw"
+
+
+@pytest.mark.parametrize("date,dimension", [(None, "latest_news"), ("2026-08-01", "earnings"), ("2026-12-04", "announcements")])
+def test_background_unknown_or_future_news_cannot_support_a_current_catalyst(date, dimension):
+    from src.services.empty_news import guard_news_claims
+    result = SimpleNamespace(code="603077", name="样本公司", report_language="en", dashboard={
+        "news_sources": [{"title": "样本公司 contract", "dimension": dimension, "published_date": date}],
+        "intelligence": {"positive_catalysts": ["2026-12-02 contract"], "risk_alerts": []}})
+    guard_news_claims(result, now=NOW)
+    assert result.dashboard["intelligence"]["positive_catalysts"] == []
+
+
+def test_structured_financial_evidence_exposes_all_core_fields_and_zero_without_invention():
+    from src.formatters import format_financial_snapshot
+    result = SimpleNamespace(fundamental_context={"earnings": {"data": {"financial_report": {
+        "report_date": "2026-09-30", "period_basis": "year_to_date", "revenue": 285000000,
+        "net_profit_parent": 0, "net_profit_deducted": None, "operating_cash_flow": 101000000,
+        "roe": 1.5, "debt_to_assets": 64.96, "source": "fixture", "currency": "CNY",
+        "missing_reasons": {"net_profit_deducted": "provider_field_missing"}}}}})
+    text = format_financial_snapshot(result)
+    assert "年初至报告期末累计" in text and "2.85亿" in text and "经营现金流: 1.01亿" in text
+    assert "归母净利: 0.00" in text and "扣非净利: N/A" in text and "ROE: 1.50%" in text
+    assert "fixture" in text and "provider_field_missing" in text
+
+
+def test_market_fallback_preserves_verified_facts_and_explains_stats_failure():
+    value = analyzer()
+    overview = MarketOverview(date="2026-12-03", indices=[MarketIndex(code=str(i), name=f"指数{i}", current=101,
+        change_pct=1 if i else -1, amount=1e8, quality_verification={"status": "verified"}) for i in range(6)],
+        top_sectors=[{"name": "样本板块", "change_pct": 1}], statistics_verification={"status": "unverified",
+        "issues": ["all_market_statistics_sources_unavailable"], "attempts": [{"provider": "Fixture", "issues": ["timeout"]}]})
+    with patch("src.market_analyzer.get_market_now", return_value=NOW):
+        text = value._generate_unverified_review(overview, [])
+    assert "5 涨、1 跌、0 平" in text and "Fixture: timeout" in text
+    assert "不将六个指数成交额相加" in text and "待核验原始榜单" in text and "样本板块" in text
+    assert "后续核验清单" in text and "仓位0" not in text
+
+
+def test_tushare_full_market_daily_uses_the_known_session_without_calendar_or_wildcard():
+    from data_provider.tushare_fetcher import TushareFetcher
+    value = TushareFetcher.__new__(TushareFetcher)
+    value._api = object()
+    value._get_china_now = Mock(return_value=NOW)
+    value._get_trade_dates = Mock(side_effect=AssertionError("session is already verified"))
+    value.is_api_denied = Mock(return_value=False)
+    value._call_api_with_rate_limit = Mock(side_effect=[pd.DataFrame([
+        {"ts_code": "600519.SH", "trade_date": "20261202", "close": 101, "pre_close": 100, "amount": 1000}]),
+        pd.DataFrame([{"ts_code": "600519.SH", "name": "fixture"}])])
+    stats = value.get_market_stats(session_date="2026-12-02")
+    request = value._call_api_with_rate_limit.call_args_list[0]
+    assert request.args == ("daily",) and request.kwargs == {"trade_date": "20261202", "limit": 6000}
+    assert stats["quote_date"] == "2026-12-02" and stats["up_count"] == 1
+    assert stats["total_amount"] == 0.01  # Provider thousands converted to CNY, then 100m units.
+
+
+def test_stats_manager_supplies_confirmed_session_and_keeps_empty_source_attempts():
+    class SessionProvider:
+        name, priority = "SessionFixture", 0
+        def get_market_stats(self, *, session_date):
+            assert session_date == "2026-12-02"
+            return None
+    manager = DataFetcherManager(fetchers=[SessionProvider()])
+    with patch.object(manager, "_get_tickflow_fetcher", return_value=None), patch("src.core.trading_calendar.get_market_now", return_value=NOW):
+        result = manager.get_market_stats(verify_session=True)
+    quality = result["quality_verification"]
+    assert quality["status"] == "unverified" and quality["session_date"] == "2026-12-02"
+    assert quality["attempts"][0]["provider"] == "SessionFixture"
+    assert "total_amount" not in result
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_tushare_full_market_rejects_truncated_pagination_or_duplicate_stocks(duplicate):
+    from data_provider.tushare_fetcher import TushareFetcher
+    value = TushareFetcher.__new__(TushareFetcher)
+    value._api = object()
+    value._get_china_now = Mock(return_value=NOW)
+    value.is_api_denied = Mock(return_value=False)
+    frame = pd.DataFrame({"ts_code": ["600519.SH"] * (2 if duplicate else 6000)})
+    value._call_api_with_rate_limit = Mock(side_effect=[frame] if duplicate else [frame, frame])
+    assert value.get_market_stats(session_date="2026-12-02") is None
+    assert all(call.args == ("daily",) for call in value._call_api_with_rate_limit.call_args_list)
+
+
+def test_market_profile_and_unproven_orders_are_never_company_catalysts():
+    from src.services.empty_news import guard_news_claims
+    result = SimpleNamespace(code="603077", name="样本公司", report_language="zh", dashboard={
+        "news_sources": [{"title": "样本公司业务介绍", "snippet": "订单信息未知", "dimension": "latest_news", "published_date": "2026-12-02"}],
+        "intelligence": {"positive_catalysts": ["2026-12-02：业务介绍未提供订单及直接受益证据。"],
+            "risk_alerts": ["2026-12-02：公司受到处罚，估值承压。"]}})
+    guard_news_claims(result, now=NOW)
+    assert result.dashboard["intelligence"]["positive_catalysts"] == []
+    assert result.dashboard["intelligence"]["risk_alerts"] == []
+
+
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
     attempts = []

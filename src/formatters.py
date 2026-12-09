@@ -337,6 +337,43 @@ def chunk_content_by_sentences(content: str, max_bytes: int) -> List[str]:
     return [chunk + _page_marker(i, len(chunks)) for i, chunk in enumerate(chunks)]
 
 
+def format_financial_snapshot(result, language="zh") -> str:
+    """Expose the structured financial core without relying on model selection."""
+    from src.services.quote_validation import number
+    context = getattr(result, "fundamental_context", None)
+    if not isinstance(context, dict):
+        return ""
+    earnings = context.get("earnings") or {}
+    if not isinstance(earnings, dict):
+        return ""
+    data = earnings.get("data", earnings)
+    report = data.get("financial_report") if isinstance(data, dict) else None
+    if not isinstance(report, dict) or not report:
+        return ""
+    english = language != "zh"
+    basis = {"year_to_date": "Year-to-date cumulative" if english else "年初至报告期末累计",
+             "single_quarter": "Single quarter" if english else "单季度"}.get(report.get("period_basis"),
+                 "Period basis unconfirmed; do not infer a single quarter" if english else "累计/单季口径未确认，不推断单季")
+    labels = (("revenue", "Revenue", "营收"), ("net_profit_parent", "Parent net profit", "归母净利"),
+              ("net_profit_deducted", "Recurring net profit", "扣非净利"), ("operating_cash_flow", "Operating cash flow", "经营现金流"),
+              ("roe", "ROE", "ROE"), ("debt_to_assets", "Debt/assets", "资产负债率"))
+    values = []
+    for field, en, zh in labels:
+        value = number(report.get(field))
+        text = "N/A" if value is None else f"{value:,.2f}"
+        if value is not None and field in {"roe", "debt_to_assets"}:
+            text += "%"
+        elif value is not None and not english:
+            text = f"{value / 1e8:.2f}亿" if abs(value) >= 1e8 else f"{value / 1e4:.2f}万" if abs(value) >= 1e4 else text
+        values.append(f"{en if english else zh}: {text}")
+    source = report.get("source") or ", ".join(dict.fromkeys((report.get("field_sources") or {}).values())) or "N/A"
+    lines = [f"💼 {'Financial evidence' if english else '财务核验'}: {report.get('report_date') or 'N/A'} / {basis}",
+             "; ".join(values), f"{'Financial source / currency' if english else '财务来源 / 币种'}: {source} / {report.get('currency') or 'N/A'}"]
+    if report.get("missing_reasons"):
+        lines.append(f"{'Missing reasons' if english else '缺失原因'}: {report['missing_reasons']}")
+    return "\n".join(lines)
+
+
 def format_report_evidence(result, language="zh") -> str:
     """Render verified runtime provenance; do not extract citations from AI prose."""
     from urllib.parse import quote, urlparse, parse_qsl
@@ -368,6 +405,22 @@ def format_report_evidence(result, language="zh") -> str:
             message = ("; ".join(quality.get("issues") or ["unverified"]) if english else
                        "；".join(dict.fromkeys(reasons.get(issue, "行情信息不完整") for issue in quality.get("issues", []))))
             lines.append(f"⚠️ {'Validation' if english else '验证状态'}: {message or ('unverified' if english else '未验证')}")
+    if isinstance(quality, dict):
+        supplementary = quality.get("supplementary_fields") or {}
+        labels = {"pe_ratio": "PE", "pb_ratio": "PB", "volume_ratio": "Volume ratio" if english else "量比", "turnover_rate": "Turnover rate" if english else "换手率"}
+        fields = [f"{labels[key]}: {item['value']} ({item.get('source') or 'N/A'} / {item.get('quote_date') or 'N/A'})"
+                  for key, item in supplementary.items() if key in labels and isinstance(item, dict) and item.get("value") is not None]
+        if fields:
+            lines.append(("Supplementary reference (not independently cross-checked): " if english else "估值/量价参考（非双源核验）: ") + "; ".join(fields))
+        missing = [labels[key] for key in (quality.get("supplementary_missing_reasons") or {}) if key in labels]
+        if missing:
+            lines.append(("Missing supplementary fields: " if english else "补充字段缺失: ") + ", ".join(missing)
+                         + ("; provider missing or no verified same-session reference." if english else "；上游未返回，或补充来源的交易日/时点未通过核验。"))
+    financial = format_financial_snapshot(result, language)
+    if financial:
+        lines.extend(["", financial])
+    if dashboard.get("news_verification_note"):
+        lines.extend(["", str(dashboard["news_verification_note"])])
     references = []
     seen = set()
     for item in dashboard.get("news_sources") or []:

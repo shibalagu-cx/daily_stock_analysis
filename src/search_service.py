@@ -321,6 +321,8 @@ def collect_news_sources(intel_results: Dict[str, SearchResponse], *,
             seen.add(key)
             sources.append({"title": getattr(item, "title", ""), "url": url,
                             "source": getattr(item, "source", ""),
+                            "snippet": getattr(item, "snippet", ""),
+                            "relevance_category": getattr(item, "relevance_category", None),
                             "published_date": getattr(item, "published_date", None),
                             "dimension": dimension})
     return sources
@@ -3097,6 +3099,12 @@ class SearchService:
         content_text = " ".join(filter(None, [item.title, item.snippet])).lower()
         parsed_url = urlparse(item.url or "")
         host = (parsed_url.hostname or "").lower()
+        # Home/column landing pages have no article publication date, even when
+        # a search engine attaches a recent crawl date to them.
+        if (parsed_url.path.rstrip("/") in {"", "/home", "/index.html", "/index.htm"}
+                and re.search(r"Stock Market Live|Quotes, Business|^财富号[_— -]*东方财富网$|^Yahoo Finance$",
+                              item.title or "", re.I)):
+            return True
         # Listing/recommendation pages remain listings even when the search
         # snippet omits ratings, file size and download buttons.
         if ((host == "apps.apple.com" and "/app/" in parsed_url.path.lower())
@@ -3582,7 +3590,8 @@ class SearchService:
                 title = item.title or ""
                 garbled = "\ufffd" in title or (not re.search(r"[\u4e00-\u9fff]", title) and len(re.findall(r"[\u0100-\u052f]", title)) >= 3)
                 secondary_ai = bool(re.search(
-                    r"AI\s*分析.*目标价|AI\s+analysis.*target|目标价是多少|目标价区间.*测算逻辑|股价.*能否(?:达到|涨到)",
+                    r"AI\s*分析.*目标价|AI\s+analysis.*target|目标价是多少|目标价区间.*测算逻辑|股价.*能否(?:达到|涨到)|"
+                    r"深度分析.*评级.*估值.*技术信号|股票预测和分析师评级|股票最新价格行情.*实时走势图",
                     title, re.I))
                 old_year = re.search(r"(?<!\d)(20\d{2})(?!\d)", title)
                 old_undated = not item.published_date and old_year and int(old_year.group(1)) < (datetime.now().date() - timedelta(days=cls.ANALYTICAL_INTEL_LOOKBACK_DAYS)).year
@@ -3600,13 +3609,30 @@ class SearchService:
                 market_noise = dimension == "market_news" and bool(re.search(
                     r"最简单的办法|叩富问财|新股民关心.*老股民|彻底不装了|狂抛|股池|稳赚|翻倍秘诀|大涨是假象|下午.*变脸|"
                     r"(?:明天|明日|下周).{0,28}(?:有望爆发|必涨|暴涨)|资金早已提前进场|"
-                    r"how to (?:buy|read|trade) stocks|stock market for beginners",
+                    r"不出意外|(?:明天|明日|下周).{0,25}大概率|how to (?:buy|read|trade) stocks|stock market for beginners",
                     title + " " + (item.source or ""), re.I))
                 foreign_codes = set(re.findall(r"(?<!\d)(?:00|30|60|68|83|87)\d{4}(?!\d)", title)) - {stock_code}
                 company_dimension = dimension in {"latest_news", "announcements", "risk_check"} and not cls.is_index_or_etf(stock_code, stock_name)
                 direct = item.relevance_category == cls._DIRECT_NEWS_CATEGORY and (item.relevance_score or 0) > 0
                 names_company = bool(stock_code and stock_code in title or stock_name and stock_name in title)
-                if garbled or secondary_ai or old_undated or market_noise or (company_dimension and (not direct or (foreign_codes and not names_company))):
+                primer = bool(re.search(r"股票代码.*主营业务|主营业务.*一文看懂|股票代码.*一文看懂|^.{0,20}公司简介[：:]", title))
+                roundup = bool(stock_code and stock_code != "market" and not cls.is_index_or_etf(stock_code, stock_name)
+                               and re.search(r"牛市早报|市场早报|财经早报|财经早餐|市场晚报", title))
+                # Explicit original publication dates and dated article URL paths
+                # take precedence over a conflicting search-index freshness label.
+                original_dates = re.findall(r"(?:发布时间|发布日期|发布于|published\s+(?:on|at))\s*[：:]?\s*(20\d{2}[-/]\d{1,2}[-/]\d{1,2})",
+                                            item.snippet or "", re.I)
+                original_dates += ["-".join(parts) for parts in re.findall(r"/(20\d{2})/(\d{2})/(\d{2})(?:/|\D)", item.url or "")]
+                original_dates += re.findall(r"/(20\d{2}-\d{2}-\d{2})(?:/|\D)", item.url or "")
+                date_conflict = False
+                if item.published_date:
+                    try:
+                        claimed = datetime.fromisoformat(str(item.published_date).replace("Z", "+00:00")).date()
+                        date_conflict = any(abs((claimed - datetime.strptime(d.replace("/", "-"), "%Y-%m-%d").date()).days) > 3
+                                            for d in original_dates)
+                    except ValueError:
+                        date_conflict = bool(original_dates)
+                if garbled or secondary_ai or old_undated or market_noise or primer or roundup or date_conflict or (company_dimension and (not direct or (foreign_codes and not names_company))):
                     dropped_low_quality += 1
                     continue
             is_official_source = cls._is_trusted_official_news_source(item)

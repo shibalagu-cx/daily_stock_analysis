@@ -4915,6 +4915,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | Indicator | Value | Note |
 |------|------|------|
 | Latest Report Period | {report_date} | From structured financial report fields |
+| Period basis | {financial_report.get('period_basis', 'unknown')} | year_to_date means January through the report end; never call it a single quarter |
 | Revenue | {financial_report.get('revenue', 'N/A')} | |
 | Net Profit Attributable to Parent | {financial_report.get('net_profit_parent', 'N/A')} | |
 | Net Profit excluding non-recurring items | {financial_report.get('net_profit_deducted', 'N/A')} | |
@@ -4934,6 +4935,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 指标 | 数值 | 说明 |
 |------|------|------|
 | 最近报告期 | {report_date} | 来自结构化财报字段 |
+| 累计/单季口径 | {financial_report.get('period_basis', 'unknown')} | year_to_date 为年初至报告期末累计，禁止当作单季度；unknown 不推断单季 |
 | 营业收入 | {financial_report.get('revenue', 'N/A')} | |
 | 归母净利润 | {financial_report.get('net_profit_parent', 'N/A')} | |
 | 扣非净利润 | {financial_report.get('net_profit_deducted', 'N/A')} | |
@@ -5280,6 +5282,7 @@ Below are the news search results for **{stock_name}({code})** from the last {ne
 2. 🎯 **Positive catalysts**: earnings, contracts, policy
 3. 📊 **Earnings expectations**: annual report previews, earnings flash reports
 4. 🕒 **Time rules (mandatory)**:
+   - Business profiles, generic market roundups and absence of search matches are not company catalysts or dated risk events. Keep search limitations separate. Never invent an event date from the report date.
    - Every item written to `risk_alerts` / `positive_catalysts` / `latest_news` must include a specific date (YYYY-MM-DD)
    - Ignore all news older than the last {news_window_days} days
    - Ignore all news whose publication date is unknown or cannot be determined
@@ -5295,6 +5298,7 @@ Below are the news search results for **{stock_name}({code})** from the last {ne
 2. 🎯 **利好催化**：业绩、合同、政策
 3. 📊 **业绩预期**：年报预告、业绩快报
 4. 🕒 **时间规则（强制）**：
+   - 主营业务介绍、泛市场早报、未检索到风险不属于公司新增催化或带日期的风险事件；检索限制单独披露，不得用报告日期补造事件日期。
    - 输出到 `risk_alerts` / `positive_catalysts` / `latest_news` 的每一条都必须带具体日期（YYYY-MM-DD）
    - 超出近{news_window_days}日窗口的新闻一律忽略
    - 时间未知、无法确定发布日期的新闻一律忽略

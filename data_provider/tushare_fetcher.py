@@ -1260,7 +1260,7 @@ class TushareFetcher(BaseFetcher):
 
         return None
 
-    def get_market_stats(self, *, allow_cache: bool = True) -> Optional[dict]:
+    def get_market_stats(self, *, allow_cache: bool = True, session_date: Optional[str] = None) -> Optional[dict]:
         """
         获取市场涨跌统计 (Tushare Pro)
         2000积分 每天访问该接口 ts.pro_api().rt_k 两次
@@ -1279,11 +1279,11 @@ class TushareFetcher(BaseFetcher):
             current_clock = china_now.strftime("%H:%M")
             current_date = china_now.strftime("%Y%m%d")
 
-            trade_dates = self._get_trade_dates(current_date)
-            if not trade_dates:
+            trade_dates = self._get_trade_dates(current_date) if session_date is None else []
+            if not trade_dates and session_date is None:
                 return None
 
-            if current_date in trade_dates:
+            if (session_date or "").replace("-", "") == current_date or current_date in trade_dates:
                 if current_clock < '09:30' or current_clock > '16:30':
                     use_realtime = False
                 else:
@@ -1308,7 +1308,9 @@ class TushareFetcher(BaseFetcher):
                     return None
             else:
 
-                if current_date not in trade_dates:
+                if session_date is not None:
+                    last_date = datetime.strptime(session_date.replace("-", ""), "%Y%m%d").strftime("%Y%m%d")
+                elif current_date not in trade_dates:
                     last_date = self._pick_trade_date(trade_dates, use_today=True)  # 拿最近的日期
                 else:
                     if current_clock < '09:30': 
@@ -1322,11 +1324,19 @@ class TushareFetcher(BaseFetcher):
                 try:
                     df = self._call_api_with_rate_limit(
                         "daily",
-                        ts_code='3*.SZ,6*.SH,0*.SZ,92*.BJ',
-                        start_date=last_date,
-                        end_date=last_date,
+                        trade_date=last_date,
+                        limit=6000,
                     )
                     if df is None or df.empty:
+                        return None
+                    if len(df) >= 6000:
+                        extra = self._call_api_with_rate_limit("daily", trade_date=last_date, limit=6000, offset=6000)
+                        if extra is None or len(extra) >= 6000:
+                            logger.warning("[Tushare] Full-market daily coverage is incomplete")
+                            return None
+                        df = pd.concat([df, extra], ignore_index=True)
+                    if "ts_code" in df and df["ts_code"].duplicated().any():
+                        logger.warning("[Tushare] Duplicate stocks in full-market daily response")
                         return None
                     # 为防止不同接口返回的列名大小写不一致（例如 rt_k 返回小写，daily 返回大写），统一将列名转为小写
                     df = df.copy()

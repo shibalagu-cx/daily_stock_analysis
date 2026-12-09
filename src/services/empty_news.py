@@ -23,6 +23,83 @@ from typing import Any, Optional, Tuple
 
 from src.report_language import SUPPORTED_REPORT_LANGUAGES
 
+
+def guard_news_claims(result, *, max_age_days=3, now=None):
+    """Keep dated company events distinct from background and search limitations.
+
+    Apply before persistence in both classic and Agent pipelines. Raw responses
+    and the caller's original dashboard remain available for internal inspection.
+    """
+    import re
+    from copy import deepcopy
+    from datetime import datetime, timedelta
+    from src.core.trading_calendar import get_market_for_stock, get_market_now
+
+    dashboard = getattr(result, "dashboard", None)
+    if not isinstance(dashboard, dict) or "news_sources" not in dashboard:
+        return
+    dashboard = deepcopy(dashboard)
+    result.dashboard = dashboard
+    intel = dashboard.get("intelligence")
+    if not isinstance(intel, dict):
+        return
+    now = now or get_market_now(get_market_for_stock(getattr(result, "code", "")))
+    english = getattr(result, "report_language", "zh") == "en"
+    sources = []
+    for source in dashboard.get("news_sources") or []:
+        if not isinstance(source, dict) or source.get("dimension") not in {"latest_news", "announcements", "risk_check"}:
+            continue
+        try:
+            day = datetime.fromisoformat(str(source.get("published_date")).replace("Z", "+00:00")).date()
+        except ValueError:
+            continue
+        if not now.date() - timedelta(days=max(1, int(max_age_days))) <= day <= now.date():
+            continue
+        surface = " ".join(str(source.get(k) or "") for k in ("title", "snippet"))
+        identity = any(str(v).casefold() in surface.casefold() for v in (getattr(result, "code", ""), getattr(result, "name", "")) if v)
+        if identity or source.get("relevance_category") == "direct_company_news":
+            sources.append((day.isoformat(), surface.lower()))
+    event_terms = {
+        "positive_catalysts": ("回购", "中标", "签约", "合同", "获批", "订单", "分红", "增持", "预增", "扭亏", "良率", "量产", "投产", "专利", "buyback", "repurchase", "contract", "approval", "dividend", "yield", "order", "patent", "guidance"),
+        "risk_alerts": ("减持", "处罚", "立案", "诉讼", "预亏", "亏损", "解禁", "违约", "penalty", "lawsuit", "loss", "investigation", "share sale", "unlock", "default"),
+    }
+    absence = re.compile(r"未检索到|检索未(?:命中|发现)|搜索.{0,5}未发现|未发现.{0,20}(?:减持|处罚|业绩变脸)|未提供.{0,12}(?:公告|重大利空)")
+    non_event = re.compile(r"主营业务|业务介绍|并非.{0,12}(?:新合同|催化)|未提供.{0,24}(?:订单|直接受益)|business profile|not (?:a |an )?(?:new )?catalyst", re.I)
+    technical = re.compile(r"技术风险|均线|MA\d|支撑|破位|市盈率|估值口径|technical|moving average|valuation", re.I)
+    removed = 0
+    for field, terms in event_terms.items():
+        kept = []
+        items = intel.get(field) or []
+        items = items if isinstance(items, list) else [items]
+        for item in items:
+            text = str(item)
+            if field == "positive_catalysts" and non_event.search(text):
+                removed += 1
+                continue
+            if field == "risk_alerts" and (absence.search(text) or re.search(r"(?:no|without) (?:verified |recent )?(?:news|evidence).{0,20}(?:found|identified)|search.{0,20}did not find", text, re.I)):
+                removed += 1
+                continue
+            if (field == "risk_alerts" and technical.search(text)
+                    and not re.search(r"减持|处罚|立案|诉讼|解禁|违约|penalty|lawsuit|investigation", text, re.I)):
+                kept.append(text)
+                continue
+            dates = re.findall(r"20\d{2}-\d{2}-\d{2}", text)
+            matching = [surface for day, surface in sources if day in dates]
+            if matching and any(term in text.lower() and any(term in s for s in matching) for term in terms):
+                kept.append(text)
+            else:
+                removed += 1
+        intel[field] = kept
+    if removed or not sources:
+        dashboard["news_verification_note"] = (
+            f"Search checked as of {now:%Y-%m-%d %H:%M}: {len(sources)} recent company sources; no match does not establish absence of risk. Background and ungrounded claims are excluded from event alerts."
+            if english else f"检索核验截至 {now:%Y-%m-%d %H:%M}：近窗口内公司来源 {len(sources)} 条；未命中不等于不存在风险。背景介绍及缺少来源支撑的表述不列为事件警报或利好催化。"
+        )
+    if not english:
+        battle = dashboard.get("battle_plan") or {}
+        if isinstance(battle, dict) and isinstance(battle.get("action_checklist"), list):
+            battle["action_checklist"] = [re.sub(r"明确\s+dated\s*的", "明确日期的", str(x)) for x in battle["action_checklist"]]
+
 _ZH_NOT_CONFIGURED = "⚠️ 未配置搜索渠道，本次分析未纳入新闻面证据。"
 _EN_NOT_CONFIGURED = (
     "⚠️ No news search channel is configured; "

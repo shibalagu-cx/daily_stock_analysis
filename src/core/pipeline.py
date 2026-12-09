@@ -107,6 +107,7 @@ from src.core.stock_execution_context import (
     set_current_stock_cancellation,
 )
 from src.services.quote_validation import assess_quote, guard_unverified_result, number
+from src.services.empty_news import guard_news_claims
 from src.enums import ReportType
 from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
 from src.core.trading_calendar import (
@@ -1214,6 +1215,7 @@ class StockAnalysisPipeline:
                     if not isinstance(result.dashboard, dict):
                         result.dashboard = {}
                     result.dashboard["news_sources"] = news_sources
+                guard_news_claims(result, max_age_days=getattr(self.config, "news_max_age_days", 3))
                 self._append_daily_data_source(result, context, analysis_target)
 
             # Step 8: 保存分析历史记录
@@ -2160,6 +2162,7 @@ class StockAnalysisPipeline:
 
             if result:
                 guard_unverified_result(result, realtime_quote)
+                guard_news_claims(result, max_age_days=getattr(self.config, "news_max_age_days", 3))
                 self._append_daily_data_source(
                     result,
                     analysis_context,

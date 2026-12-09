@@ -246,6 +246,7 @@ class UnifiedRealtimeQuote:
     change_60d: Optional[float] = None      # 60日涨跌幅(%)
     high_52w: Optional[float] = None        # 52周最高
     low_52w: Optional[float] = None         # 52周最低
+    field_sources: Optional[Dict[str, Any]] = None  # Per-field session evidence for supplemented values.
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典（过滤 None 值）"""
@@ -257,7 +258,7 @@ class UnifiedRealtimeQuote:
         # 只添加非 None 的字段
         optional_fields = [
             'fetched_at', 'provider_timestamp', 'quote_date', 'is_stale', 'stale_seconds',
-            'fallback_from', 'market', 'currency', 'data_quality', 'missing_fields', 'quality_verification', 'upstream_source', 'snapshot_kind',
+            'fallback_from', 'market', 'currency', 'data_quality', 'missing_fields', 'quality_verification', 'upstream_source', 'snapshot_kind', 'field_sources',
             'price', 'change_pct', 'change_amount', 'volume', 'amount',
             'volume_ratio', 'turnover_rate', 'amplitude',
             'open_price', 'high', 'low', 'pre_close',

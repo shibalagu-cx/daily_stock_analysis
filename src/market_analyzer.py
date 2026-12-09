@@ -2066,7 +2066,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 lines.append(f"- {idx.name}: {kind} / {idx.quote_date or quality.get('quote_date') or 'N/A'} / {idx.source or quality.get('source') or 'N/A'} / {idx.provider_timestamp or 'N/A'}")
         return "\n".join(lines)
 
-    def _build_sector_block(self, overview: MarketOverview) -> str:
+    def _build_sector_block(self, overview: MarketOverview, *, unverified: bool = False) -> str:
         """Build industry and concept ranking blocks."""
         self._normalize_overview(overview)
         if (
@@ -2082,6 +2082,9 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         def append_ranking(title: str, name_label: str, rows: List[Dict]) -> None:
             if not rows:
                 return
+            if unverified:
+                title = (title.replace("领涨", "原始高位排序（待核验）").replace("领跌", "原始低位排序（待核验）")
+                         .replace("Leading", "Unverified Higher-change").replace("Lagging", "Unverified Lower-change"))
             if lines:
                 lines.append("")
             lines.extend([
@@ -2149,7 +2152,9 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             meta = f" ({' / '.join(meta_parts)})" if meta_parts else ""
         else:
             meta = f"（{' / '.join(meta_parts)}）" if meta_parts else ""
-        return f"- {idx}. {title_text}{meta}"
+        commentary = bool(re.search(r"复盘|观点|预测|策略|看多|看空|review|opinion|forecast", title, re.I))
+        kind = ("Market commentary" if language == "en" else "市场复盘/观点") if commentary else ("Retrieved lead; original not independently verified" if language == "en" else "检索线索，原文未独立核实")
+        return f"- {idx}. {title_text}{meta} — {kind}"
 
     @staticmethod
     def _compact_news_text(value: str, *, limit: int) -> str:
@@ -2847,8 +2852,8 @@ Market conditions can change quickly. The data above is for reference only and d
         if self._quotes_verified(overview):
             notice = ("Index quotes passed verification, but critical breadth/turnover data is incomplete; no market score or position sizing."
                       if english else "指数行情已通过交叉验证，但关键市场宽度或成交额数据不完整；暂不提供市场评分和具体仓位建议。")
-        stats = ("Breadth and turnover: unavailable or not yet published; zero placeholders are not observations."
-                 if english else "市场宽度、成交额：缺失或尚未形成；不将占位零值当作真实统计。")
+        stats = ("Full-market breadth/turnover statistics were not obtained or verified; zero placeholders are not observations."
+                 if english else "全市场涨跌家数、涨跌停家数及成交统计：未取得或尚未验证，不将占位零值当作真实统计。")
         if any(getattr(overview, key) is not None for key in ("up_count", "down_count", "total_amount")):
             stats = ("Some breadth/turnover fields were obtained; completeness and session verification are not established."
                      if english else "已取得部分市场宽度或成交额字段，但本轮完整性、交易日或交叉验证尚不充分，暂不据此判断资金与情绪。")
@@ -2857,11 +2862,34 @@ Market conditions can change quickly. The data above is for reference only and d
             stats += (f"\n{'Statistics date / source / validation' if english else '统计日期 / 来源 / 验证'}: "
                       f"{quality.get('quote_date') or 'N/A'} / {quality.get('source') or 'N/A'} / "
                       f"{quality.get('status') or 'unverified'} ({', '.join(quality.get('issues') or [])})")
+            attempts = quality.get("attempts") or []
+            if attempts:
+                reasons = {"unavailable_or_timeout": "未返回或超时", "missing_provider_date": "缺少原始日期",
+                           "missing_provider_timestamp": "缺少上游时间", "wrong_trading_session": "交易日不匹配",
+                           "incomplete_market_statistics": "统计字段不完整", "backup_source_disagreement": "来源数值不一致",
+                           "no_verified_independent_backup": "缺少独立来源核验"}
+                stats += "\n" + ("Source attempts: " if english else "取数与核验记录: ") + "; ".join(
+                    f"{item.get('provider') or 'N/A'}: {', '.join(issue if english else reasons.get(issue, issue) for issue in item.get('issues') or ['available'])}"
+                    for item in attempts)
+        if any(number(index.amount) is not None and number(index.amount) > 0 for index in overview.indices):
+            stats += ("\nIndex-table turnover remains available in its own coverage; overlapping indices must not be added into a full-market total."
+                      if english else "\n指数表中的成交额仍按各自覆盖口径展示；指数覆盖可能重叠，不将六个指数成交额相加冒充全市场成交额。")
         heading = f"## {overview.date} {self._get_market_scope_name()} {title}" if premarket else self._phase_report_text(self._get_review_title(overview.date), report_date=overview.date) + (" · Unverified data" if english else " · 数据未验证")
         rows = [heading, "", "### 1. Market Summary" if english else "### 一、盘面总览", notice,
                 f"{'Reference session' if english else '参考交易日'}: {target}", ""]
         if premarket:
             rows.append("Use the previous completed session; today's auction is separate." if english else "依据上一完整交易日观察；今日集合竞价与昨日收盘数据分开，不推断尚未发生的今日盘面。")
+        if self._quotes_verified(overview):
+            changes = [index for index in overview.indices if number(index.change_pct) is not None]
+            rising = sum(index.change_pct > 0 for index in changes)
+            falling = sum(index.change_pct < 0 for index in changes)
+            flat = len(changes) - rising - falling
+            rows.append((f"Verified index observations for {target}: {rising} up, {falling} down, {flat} flat. These are index-level facts, not market-wide breadth."
+                         if english else f"参考交易日 {target} 的已核验指数：{rising} 涨、{falling} 跌、{flat} 平。该计数仅描述所列指数，不代表全市场个股涨跌家数。"))
+            if changes:
+                strongest, weakest = max(changes, key=lambda item: item.change_pct), min(changes, key=lambda item: item.change_pct)
+                rows.append((f"Relative index performance: {strongest.name} {strongest.change_pct:+.2f}% versus {weakest.name} {weakest.change_pct:+.2f}%. No market-wide liquidity or fund-flow conclusion follows from this ranking."
+                             if english else f"指数相对表现：{strongest.name} {strongest.change_pct:+.2f}% 相对较强，{weakest.name} {weakest.change_pct:+.2f}% 相对较弱；该比较不推断全市场量能、资金流入流出或板块主线。"))
         if not any(index.current is not None for index in overview.indices) or (self.region == "tw" and not any(index.code == "TWII" for index in overview.indices)):
             rows.append("insufficient index data" if english else "指数数据不足")
         rows.extend(["", "### 2. Major Indices" if english else "### 二、指数结构",
@@ -2873,12 +2901,19 @@ Market conditions can change quickly. The data above is for reference only and d
                                  if english else "已取得板块榜，但其交易日及独立来源尚未完成核验；暂不据此确认领涨、领跌或市场主线。")
             rows.extend(["", "### 3. Sector Highlights" if english else "### 三、板块主线",
                          sector_notice])
+            if overview.top_sectors or overview.bottom_sectors or overview.top_concepts or overview.bottom_concepts:
+                rows.extend(["", "Raw rankings below are unverified reference only; session/source coverage is unknown."
+                             if english else "以下为待核验原始榜单，交易日/来源覆盖尚未确认，仅供核查，不作为主线或交易依据。",
+                             self._build_sector_block(overview, unverified=True)])
         if self.profile.has_market_stats:
             rows.extend(["", "### 4. Breadth & Liquidity" if english else "### 四、资金与情绪", stats])
         valid_news = [item for item in news or [] if self._get_news_field(item, "url")]
         if valid_news:
             rows.extend(["", "### 5. News Catalysts" if english else "### 五、消息催化", self._build_news_block(valid_news)])
-        rows.extend(["", "### 6. Risk Alerts" if english else "### 六、风险提示",
+        rows.extend(["", "### 6. Verification Checklist" if english else "### 六、后续核验清单",
+                     "Verify full-market counts, actual turnover and sector sessions against an independent source before upgrading the assessment. Keep the opening auction separate from the previous close."
+                     if english else "补齐全市场涨跌及涨跌停家数、实际成交额与板块交易日期，完成独立来源核验后再升级判断；盘前另行核对今日集合竞价，不与昨日收盘混算。",
+                     "", "### 7. Risk Alerts" if english else "### 七、风险提示",
                      "Wait for complete, independently verified session data." if english else "后续观察：等待完整行情、成交及市场宽度恢复，并完成独立来源交叉验证。",
                      f"*{'Generated' if english else '生成时间'}: {get_market_now(self.region).strftime('%Y-%m-%d %H:%M %Z')}*"])
         return self._with_tw_index_coverage("\n".join(rows), overview)

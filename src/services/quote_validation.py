@@ -173,6 +173,17 @@ def guard_unverified_result(result, quote):
     dashboard = deepcopy(dashboard) if isinstance(dashboard, dict) else {}
     result.dashboard = dashboard
     dashboard["quote_validation"] = dict(quality)
+    dashboard["quote_validation"]["supplementary_fields"] = {
+        field: {"value": getattr(quote, field), **((getattr(quote, "field_sources", None) or {}).get(field) or {
+            "source": quality.get("source"), "quote_date": getattr(quote, "quote_date", None)})}
+        for field in ("pe_ratio", "pb_ratio", "volume_ratio", "turnover_rate")
+        if number(getattr(quote, field, None)) is not None
+    }
+    dashboard["quote_validation"]["supplementary_missing_reasons"] = {
+        field: "provider_missing_or_no_same_session_verified_reference"
+        for field in ("pe_ratio", "pb_ratio", "volume_ratio", "turnover_rate")
+        if number(getattr(quote, field, None)) is None
+    }
     if quality.get("status") == "verified":
         return
     english = getattr(result, "report_language", "zh") == "en"
