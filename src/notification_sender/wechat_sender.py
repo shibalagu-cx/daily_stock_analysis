@@ -15,7 +15,7 @@ import uuid
 from typing import Optional
 
 from src.config import Config
-from src.formatters import chunk_content_by_sentences, strip_hidden_markdown_metadata
+from src.formatters import chunk_content_by_sentences, strip_hidden_markdown_metadata, split_stock_report_sections
 
 
 logger = logging.getLogger(__name__)
@@ -85,6 +85,26 @@ class WechatSender:
             max_bytes = min(self._wechat_max_bytes, 2000)  # 预留一定字节给系统/分页标记
         else:
             max_bytes = min(self._wechat_max_bytes, 4096)
+
+        # A stock is a hard delivery boundary, even when two stocks would fit.
+        sections = split_stock_report_sections(sanitized_content)
+        if sections:
+            all_ok = True
+            for index, (heading, section) in enumerate(sections):
+                try:
+                    chunks = chunk_content_by_sentences(section, max_bytes, continuation_heading=heading)
+                except ValueError:
+                    accepted = self._send_report_file(section, timeout_seconds=timeout_seconds)
+                else:
+                    try:
+                        accepted = self._send_wechat_pages(chunks, timeout_seconds=timeout_seconds)
+                    except Exception as exc:
+                        logger.error("WeChat Work stock delivery failed error_type=%s", type(exc).__name__)
+                        accepted = False
+                all_ok = accepted and all_ok
+                if index + 1 < len(sections):
+                    time.sleep(1)
+            return all_ok
 
         # 检查字节长度，超长则分批发送
         content_bytes = len(sanitized_content.encode('utf-8'))

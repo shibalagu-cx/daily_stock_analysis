@@ -256,8 +256,8 @@ def test_skips_downgrade_when_only_generic_risk_warning_and_sell_near_support() 
     )
 
     assert result.decision_type == "hold"
-    assert result.operation_advice == "洗盘观察"
-    assert "价格贴近支撑且未见资金持续流出" in result.risk_warning
+    assert result.operation_advice == "观望"
+    assert "价格贴近支撑且资金数据呈流入" in result.risk_warning
 
 
 def test_stability_can_infer_decision_from_natural_chinese_phrases_in_analyzer_path() -> None:
@@ -276,7 +276,7 @@ def test_stability_can_infer_decision_from_natural_chinese_phrases_in_analyzer_p
     )
 
     assert result.decision_type == "hold"
-    assert result.operation_advice == "洗盘观察"
+    assert result.operation_advice == "观望"
     assert result.dashboard["decision_stability"]["applied"] is True
 
 
@@ -297,8 +297,8 @@ def test_downgrades_sell_near_support_without_sustained_outflow() -> None:
 
     assert result.decision_type == "hold"
     assert result.sentiment_score >= 45
-    assert result.operation_advice == "洗盘观察"
-    assert "不宜仅因单日下跌直接卖出" in result.risk_warning
+    assert result.operation_advice == "观望"
+    assert "不推断资金行为意图" in result.risk_warning
 
 
 def test_preserves_sell_signal_when_significant_risk_exists_near_support() -> None:
@@ -338,5 +338,14 @@ def test_refines_hold_pullback_near_support_as_shakeout_watch() -> None:
     )
 
     assert result.decision_type == "hold"
-    assert result.operation_advice == "洗盘观察"
-    assert "更适合按洗盘观察处理" in result.risk_warning
+    assert result.operation_advice == "观望"
+    assert "支撑有效性仍需核验" in result.risk_warning
+    assert "洗盘" not in result.risk_warning
+
+
+def test_conflicting_or_neutral_flow_never_softens_sell_into_a_shakeout_call():
+    for flow in (_fund_flow(main=0, five_day=0), _fund_flow(main=-100, five_day=200)):
+        result = _result(decision_type="sell", operation_advice="卖出", score=30, current_price=30.4, change_pct=-2)
+        stabilize_decision_with_structure(result, SimpleNamespace(support_levels=[30], resistance_levels=[34]), flow)
+        assert result.decision_type == "sell" and result.operation_advice == "卖出"
+        assert "洗盘" not in result.risk_warning

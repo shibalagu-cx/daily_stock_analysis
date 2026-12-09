@@ -41,6 +41,68 @@ def test_oversized_sentence_is_never_cut():
         chunk_content_by_sentences("超长且不可分割" * 1000 + "。", 4000)
 
 
+@pytest.mark.parametrize("budget", [2000, 4000])
+def test_stock_delivery_isolates_sections_and_repeats_identity_on_continuations(budget):
+    heading_a = "### ⚪ **观望** | 样本甲(600001)"
+    heading_b = "### 🟡 **持有** | 样本乙(600002)"
+    a = heading_a + "\n\n" + "第一只股票完整说明。" * 260 + "\n\n🔗 甲股来源\nhttps://example.com/a\n---\n"
+    b = heading_b + "\n\n第二只股票完整说明。\n🔗 乙股来源\nhttps://example.com/b"
+    text = "## 决策仪表盘\n\n" + "批量状态完整说明。" * 120 + "\n\n" + a + b
+    transport = sender(wechat_max_bytes=budget)
+    with patch.object(transport, "_send_wechat_message", return_value=True) as send, patch("src.notification_sender.wechat_sender.time.sleep"):
+        assert transport.send_to_wechat(text)
+    pages = [call.args[0] for call in send.call_args_list]
+    assert len(pages) > 2 and all(len(page.encode('utf-8')) <= budget for page in pages)
+    assert all(("600001" in page) != ("600002" in page) for page in pages)
+    a_pages = [page for page in pages if "600001" in page]
+    assert all(page.startswith(heading_a + " · ") for page in a_pages[1:])
+    assert "甲股来源" in a_pages[-1] and "乙股来源" in pages[-1]
+    assert sum(page.count("第一只股票完整说明。") for page in a_pages) == 260
+    assert pages[-1].count("第二只股票完整说明。") == 1
+
+
+def test_short_stocks_are_not_combined_just_because_they_fit():
+    text = "### ⚪ **观望** | 样本甲(600001)\n说明甲。\n---\n### ⚪ **观望** | 样本乙(600002)\n说明乙。"
+    with patch.object(WechatSender, "_send_wechat_message", return_value=True) as send, patch("src.notification_sender.wechat_sender.time.sleep"):
+        assert sender().send_to_wechat(text)
+    assert send.call_count == 2
+    assert "600002" not in send.call_args_list[0].args[0]
+    assert "600001" not in send.call_args_list[1].args[0]
+
+
+def test_an_indivisible_stock_uses_its_own_attachment_and_other_stocks_continue():
+    a = "### ⚪ **观望** | 样本甲(600001)\n" + "不可切句" * 2000 + "。\n---\n"
+    b = "### ⚪ **观望** | 样本乙(600002)\n乙股完整说明。"
+    transport = sender()
+    with patch.object(transport, "_send_report_file", return_value=True) as attach, patch.object(transport, "_send_wechat_message", return_value=True) as send, patch("src.notification_sender.wechat_sender.time.sleep"):
+        assert transport.send_to_wechat(a + b)
+    assert attach.call_count == 1 and "600002" not in attach.call_args.args[0]
+    assert send.call_count == 1 and "600001" not in send.call_args.args[0]
+
+
+def test_uncertain_stock_send_never_falls_back_to_duplicate_attachment():
+    transport = sender()
+    text = "### ⚪ **观望** | 样本甲(600001)\n说明甲。\n---\n### ⚪ **观望** | 样本乙(600002)\n说明乙。"
+    with patch.object(transport, "_send_wechat_message", side_effect=[requests.Timeout(), True]) as send, patch.object(transport, "_send_report_file") as attach, patch("src.notification_sender.wechat_sender.time.sleep"):
+        assert not transport.send_to_wechat(text)
+    assert send.call_count == 2 and not attach.called
+
+
+@pytest.mark.parametrize("renderer", [False, True])
+@pytest.mark.parametrize("language,label", [("zh", "中性"), ("en", "Neutral"), ("ko", "중립")])
+def test_summary_counts_are_neutral_buckets_not_all_watch_calls(renderer, language, label):
+    results = [AnalysisResult(code="600001", name="样本甲", sentiment_score=50, trend_prediction="震荡",
+        operation_advice="持有", action="hold", decision_type="hold"),
+        AnalysisResult(code="600002", name="样本乙", sentiment_score=50, trend_prediction="震荡",
+        operation_advice="观望", action="watch", decision_type="hold")]
+    for item in results:
+        item.report_language = language
+    config = Config(stock_list=[], report_renderer_enabled=renderer, report_language=language)
+    with patch("src.notification.get_config", return_value=config), patch("src.services.report_renderer.get_config", return_value=config):
+        report = NotificationService().generate_wechat_dashboard(results)
+    assert f"🟡{label}:2" in report
+
+
 @pytest.mark.parametrize("renderer", [False, True])
 def test_four_stock_reports_keep_financial_provenance_and_balanced_markdown_across_pages(renderer):
     results = []
@@ -65,6 +127,16 @@ def test_four_stock_reports_keep_financial_provenance_and_balanced_markdown_acro
     assert report.count("PE: -10") == 4
     assert all(p.count("**") % 2 == 0 for p in pages)
     assert "&#xA;" not in report and "&#x20;" not in report
+    transport = sender()
+    with patch.object(transport, "_send_wechat_message", return_value=True) as send, patch("src.notification_sender.wechat_sender.time.sleep"):
+        assert transport.send_to_wechat(report)
+    delivered = [call.args[0] for call in send.call_args_list]
+    assert len(delivered) >= len(results)
+    for page in delivered:
+        owners = [item for item in results if f"({item.code})" in page]
+        assert len(owners) == 1 and owners[0].name in page
+        assert len(page.encode("utf-8")) <= 4000 and page.count("**") % 2 == 0
+    assert sum(page.count("经营现金流: 1.00亿") for page in delivered) == 4
 
 
 def test_sender_cap_pagination_and_failure_isolation():

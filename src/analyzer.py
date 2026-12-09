@@ -1223,14 +1223,14 @@ def validate_sniper_price_sanity(
 ) -> List[str]:
     """Check deterministic ordering and R:R bounds on LLM sniper points.
 
-    Additive-only guardrail: records diagnostic metadata under
-    ``dashboard["data_perspective"]["price_sanity"]`` without failing report
-    generation or altering legacy fields. When a buy report contains inverted
-    sniper points, prepends a concise warning to ``risk_alerts`` and
-    ``risk_warning`` so compact notification/share-image exits always surface it.
+    Conditional long plans are checked even when the current action is watch or
+    hold. Conflicting public points are withheld; original points and the raw
+    model response remain available for internal inspection.
     """
     if not result:
         return []
+
+    from copy import deepcopy
 
     ctx = context if isinstance(context, dict) else {}
     realtime = ctx.get("realtime") if isinstance(ctx.get("realtime"), dict) else {}
@@ -1239,9 +1239,16 @@ def validate_sniper_price_sanity(
     trend_ctx = ctx.get("trend_result") if isinstance(ctx.get("trend_result"), dict) else {}
     trend_analysis = ctx.get("trend_analysis") if isinstance(ctx.get("trend_analysis"), dict) else {}
     snapshot = result.market_snapshot if isinstance(getattr(result, "market_snapshot", None), dict) else {}
-    dash = result.dashboard if isinstance(getattr(result, "dashboard", None), dict) else None
+    dash = deepcopy(result.dashboard) if isinstance(getattr(result, "dashboard", None), dict) else None
+    if dash is not None:
+        result.dashboard = dash
     dp = dash.get("data_perspective") if isinstance(dash, dict) and isinstance(dash.get("data_perspective"), dict) else {}
     pp = dp.get("price_position") if isinstance(dp.get("price_position"), dict) else {}
+    previous = dp.get("price_sanity") or {}
+    battle = dash.get("battle_plan") if isinstance(dash, dict) else None
+    if (isinstance(previous, dict) and previous.get("suppressed")
+            and isinstance(battle, dict) and battle.get("sniper_points") == {}):
+        return list(previous.get("warnings") or [])
 
     current_price = None
     for candidate in (
@@ -1283,7 +1290,7 @@ def validate_sniper_price_sanity(
 
     warnings: List[str] = []
     inverted = False
-    if is_buy:
+    if is_buy or ideal_buy is not None or secondary_buy is not None:
         entries = [("ideal_buy", ideal_buy), ("secondary_buy", secondary_buy)]
         for entry_name, entry in entries:
             if entry is None:
@@ -1306,14 +1313,30 @@ def validate_sniper_price_sanity(
             if reward_risk < 1.0:
                 warnings.append("reward_risk_below_1")
 
+    # Check ordered downside conditions, resolving MA references from actual data.
+    for text in raw_points.values():
+        if not isinstance(text, str):
+            continue
+        moves = list(re.finditer(r"(?:跌破|失守|break(?:s|ing)?\s+below)\s*(MA\d+|\d+(?:\.\d+)?)", text, re.I))
+        for left, right in zip(moves, moves[1:]):
+            if not re.search(r"进一步|再|then|further", text[left.end():right.start()], re.I):
+                continue
+            def level(match):
+                token = match.group(1)
+                return price_references.get(token.lower()) if token.upper().startswith("MA") else float(token)
+            a, b = level(left), level(right)
+            if a is not None and b is not None and b > a:
+                warnings.append("reversed_downside_conditions")
+                inverted = True
+    warnings = list(dict.fromkeys(warnings))
     if inverted and dash is None:
         result.dashboard = {}
         dash = result.dashboard
 
     if isinstance(dash, dict):
         dp_target = dash.get("data_perspective")
-        if dp_target is None or isinstance(dp_target, dict):
-            if dp_target is None:
+        if dp_target is None or isinstance(dp_target, dict) or inverted:
+            if not isinstance(dp_target, dict):
                 dp_target = {}
                 dash["data_perspective"] = dp_target
             dp_target["price_sanity"] = {
@@ -1330,6 +1353,20 @@ def validate_sniper_price_sanity(
     if inverted:
         warning_text = _build_sniper_inverted_warning(getattr(result, "report_language", "zh"))
         if isinstance(dash, dict):
+            sanity = dash["data_perspective"]["price_sanity"]
+            sanity.update(suppressed=True, raw_sniper_points=deepcopy(raw_points), public_notice=warning_text)
+            if not isinstance(dash.get("battle_plan"), dict):
+                dash["battle_plan"] = {}
+            dash["battle_plan"]["sniper_points"] = {}
+            english = normalize_report_language(getattr(result, "report_language", "zh")) != "zh"
+            notice = ("The conditional price plan conflicts; withhold entry/stop/target levels pending review."
+                      if english else "条件交易计划存在点位冲突，买入、止损和目标位待复核，暂不据此操作。")
+            core = dash.setdefault("core_conclusion", {})
+            if isinstance(core, dict):
+                core["one_sentence"] = notice
+                core["position_advice"] = {"no_position": notice, "has_position": notice}
+            result.analysis_summary = notice
+            result.buy_reason = notice
             intel = dash.get("intelligence")
             if not isinstance(intel, dict):
                 intel = {}
@@ -1357,6 +1394,41 @@ def validate_sniper_price_sanity(
     return warnings
 
 
+def normalize_intraday_volume_claims(result, context):
+    """Keep unfinished cumulative volume out of full-session confirmations."""
+    from copy import deepcopy
+    if not isinstance(context, dict) or not (
+        context.get("volume_comparison_basis") == "intraday_partial"
+        or (context.get("today") or {}).get("is_partial_bar") is True
+    ):
+        return
+    english = normalize_report_language(getattr(result, "report_language", "zh")) != "zh"
+    notice = ("Intraday cumulative volume is not comparable with yesterday's full session; no daily shrink/expansion confirmation."
+              if english else "盘中累计量不可与昨日全天量直接比较，暂不据此确认缩量、放量或突破。")
+    dashboard = deepcopy(result.dashboard) if isinstance(getattr(result, "dashboard", None), dict) else {}
+    result.dashboard = dashboard
+    dashboard["volume_comparison"] = {"basis": "intraday_partial", "notice": notice, "full_session_ratio": None}
+    data = dashboard.setdefault("data_perspective", {})
+    if isinstance(data, dict):
+        volume = data.setdefault("volume_analysis", {})
+        if isinstance(volume, dict):
+            rt = context.get("realtime") or context.get("realtime_quote") or {}
+            volume["volume_ratio"] = rt.get("volume_ratio") if isinstance(rt, dict) else None
+            volume["volume_status"] = notice
+    battle = dashboard.get("battle_plan")
+    if isinstance(battle, dict) and isinstance(battle.get("action_checklist"), list):
+        checks = []
+        replaced = False
+        for check in battle["action_checklist"]:
+            if re.search(r"量能|成交量|量比|volume", str(check), re.I):
+                if not replaced:
+                    checks.append("⚠️ " + notice)
+                    replaced = True
+            else:
+                checks.append(check)
+        battle["action_checklist"] = checks
+
+
 def stabilize_decision_with_structure(
     result: "AnalysisResult",
     trend_result: Any = None,
@@ -1367,7 +1439,7 @@ def stabilize_decision_with_structure(
 
     The LLM can overreact to one-day price movement.  This guard keeps the
     public `decision_type` enum stable while allowing richer neutral wording
-    such as 震荡/洗盘观察 when support, resistance, and fund flow do not confirm
+    such as 震荡/观望 when support, resistance, and fund flow do not confirm
     an immediate buy/sell action.
     """
     if not result:
@@ -1484,7 +1556,7 @@ def stabilize_decision_with_structure(
                     flow_bias=flow_bias,
                 )
         elif decision_type == "sell":
-            if near_support and (flow_bias != "outflow") and not has_significant_risk:
+            if near_support and flow_bias == "inflow" and not has_significant_risk:
                 _downgrade_to_structural_hold(
                     result,
                     language,
@@ -1892,17 +1964,17 @@ def _set_structural_hold_wording(
     advice_map = {
         "zh": {
             "range": "震荡观望",
-            "shakeout": "洗盘观察",
+            "shakeout": "观望",
             "hold": "持有观察",
         },
         "en": {
             "range": "Range-bound watch",
-            "shakeout": "Shakeout watch",
+            "shakeout": "Watch",
             "hold": "Hold and watch",
         },
         "ko": {
             "range": "박스권 관망",
-            "shakeout": "흔들기 관찰",
+            "shakeout": "관망",
             "hold": "보유 관찰",
         },
     }
@@ -1912,17 +1984,17 @@ def _set_structural_hold_wording(
         "zh": {
             "buy_near_resistance": "价格接近压力位且主力资金未确认流入，不宜仅因短线反弹追买。",
             "buy_with_outflow": "主力资金流出与买入结论冲突，买点需等待支撑确认或资金回流。",
-            "sell_near_support": "价格贴近支撑且未见资金持续流出，不宜仅因单日下跌直接卖出。",
+            "sell_near_support": "价格贴近支撑且资金数据呈流入，先复核支撑是否有效；不推断资金行为意图。",
             "sell_with_inflow": "主力资金流入与卖出结论冲突，先按持有观察处理并跟踪支撑失效。",
-            "hold_shakeout": "价格回落至支撑附近但资金未确认流出，更适合按洗盘观察处理。",
+            "hold_shakeout": "价格回落至支撑附近，支撑有效性仍需核验；资金中性或信号冲突不能证明方向，暂按观望处理。",
             "hold_mid_range": "价格处于支撑与压力之间且资金流不明确，维持震荡观望更可操作。",
         },
         "en": {
             "buy_near_resistance": "Price is near resistance without confirmed main-force inflow, so chasing the rebound is not actionable.",
             "buy_with_outflow": "Main-force outflow conflicts with a buy call; wait for support confirmation or capital inflow.",
-            "sell_near_support": "Price is near support without sustained outflow, so a one-day drop is not enough to sell.",
+            "sell_near_support": "Price is near support and flow data indicates inflow; verify support without inferring investor intent.",
             "sell_with_inflow": "Main-force inflow conflicts with a sell call; hold and watch for support failure.",
-            "hold_shakeout": "Price pulled back near support without confirmed outflow, which is better treated as a shakeout watch.",
+            "hold_shakeout": "Price is near support that still needs verification; neutral or conflicting flow does not establish direction. Watch for confirmation.",
             "hold_mid_range": "Price is between support and resistance with neutral fund flow, so range-bound watch is more actionable.",
         },
         "ko": {
@@ -1930,12 +2002,12 @@ def _set_structural_hold_wording(
             "buy_with_outflow": "주력 자금 유출이 매수 결론과 상충하므로 지지 확인이나 자금 재유입을 기다려야 합니다.",
             "sell_near_support": "가격이 지지선에 근접했고 지속적 유출이 없어 하루 하락만으로 매도하기 어렵습니다.",
             "sell_with_inflow": "주력 자금 유입이 매도 결론과 상충하므로 우선 보유 관찰하며 지지 이탈을 추적합니다.",
-            "hold_shakeout": "가격이 지지선 부근까지 눌렸지만 유출이 확인되지 않아 흔들기 관찰로 처리하는 것이 적절합니다.",
+            "hold_shakeout": "지지선의 유효성을 확인해야 합니다. 중립적이거나 상충하는 자금 신호만으로 방향을 단정하지 않습니다.",
             "hold_mid_range": "가격이 지지선과 저항선 사이이고 자금 흐름이 불명확해 박스권 관망이 더 실행 가능합니다.",
         },
     }
     reason = reason_templates.get(language, reason_templates["en"]).get(reason_key, "")
-    if calibrate_score:
+    if calibrate_score or advice_key == "shakeout":
         final_action = "watch" if advice_key in {"range", "shakeout"} else "hold"
         _bound_hold_watch_sentiment_score(result, reason=reason, final_action=final_action)
     result.operation_advice = advice
@@ -2444,7 +2516,7 @@ class GeminiAnalyzer:
 
 - 不得仅因为单日涨跌或评分跨线就在“买入/卖出”之间剧烈切换。
 - 操作建议必须同时参考价格位置（支撑/压力位）、量能/筹码、主力资金流向和风险事件。
-- 股价位于支撑与压力之间、资金流不明确时，优先输出“持有/震荡/观望/洗盘观察”等可执行的中性建议；`decision_type` 仍保持 `hold`。
+- 股价位于支撑与压力之间、资金流不明确时，优先输出“持有/震荡/观望”等中性建议；不得据此推断主力洗盘意图，`decision_type` 仍保持 `hold`。
 - 只有在接近支撑确认或有效突破压力，且资金流/量价配合时，才能给出买入；接近压力且资金流出时不得追买。
 - 只有在跌破关键支撑、主力资金持续流出或风险显著放大时，才能给出卖出/减仓。
 - 必须输出 `dashboard.phase_decision` 七字段；盘中/午休/临近收盘要给出当前动作、观察条件和下一次检查点。
@@ -2630,7 +2702,7 @@ class GeminiAnalyzer:
 
 - 不得仅因为单日涨跌或评分跨线就在“买入/卖出”之间剧烈切换。
 - 操作建议必须同时参考价格位置（支撑/压力位）、量能/筹码、主力资金流向和风险事件。
-- 股价位于支撑与压力之间、资金流不明确时，优先输出“持有/震荡/观望/洗盘观察”等可执行的中性建议；`decision_type` 仍保持 `hold`。
+- 股价位于支撑与压力之间、资金流不明确时，优先输出“持有/震荡/观望”等中性建议；不得据此推断主力洗盘意图，`decision_type` 仍保持 `hold`。
 - 只有在接近支撑确认或有效突破压力，且资金流/量价配合时，才能给出买入；接近压力且资金流出时不得追买。
 - 只有在跌破关键支撑、主力资金持续流出或风险显著放大时，才能给出卖出/减仓。
 - 必须输出 `dashboard.phase_decision` 七字段；盘中/午休/临近收盘要给出当前动作、观察条件和下一次检查点。
@@ -4612,6 +4684,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 result.model_used = model_used
                 result.report_language = report_language
                 normalize_chip_structure_availability(result, context.get("chip"))
+                normalize_intraday_volume_claims(result, context)
 
                 # 内容完整性校验（可选）
                 if not config.report_integrity_enabled:
@@ -5002,7 +5075,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | Top Inflow Sectors | {top_sector_text} | Sector flow resonance reference |
 | Top Outflow Sectors | {bottom_sector_text} | Sector risk reference |
 
-> Capital flow is only a filter on price position: never chase near resistance while main capital flows out; near support without a high-volume breakdown, prefer hold-and-watch, range-bound or shakeout-watch judgments.
+> Capital flow is only a filter on price position: never chase near resistance while main capital flows out; near support, verify price levels and use hold-and-watch or range-bound observations without inferring investor intent.
 """
             else:
                 prompt += f"""
@@ -5015,7 +5088,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 资金流入靠前板块 | {top_sector_text} | 板块资金共振参考 |
 | 资金流出靠前板块 | {bottom_sector_text} | 板块风险参考 |
 
-> 资金流向只能作为价格位置的过滤器：接近压力且主力流出时不得追买；接近支撑且未放量跌破时，优先判断为持有观察、震荡或洗盘观察。
+> 资金流向只能作为价格位置的过滤器：接近压力且主力流出时不得追买；接近支撑时先验证支撑有效性，使用持有观察或震荡措辞，不推断主力意图。
 """
 
         # 添加三大法人动向（台股筹码过滤器）— tw-only；仅当 institution 区块 status='ok'
@@ -5224,6 +5297,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         # 添加昨日对比数据
         if 'yesterday' in context:
             volume_change = context.get('volume_change_ratio', 'N/A')
+            partial_volume = context.get('volume_comparison_basis') == 'intraday_partial' or (context.get('today') or {}).get('is_partial_bar') is True
+            if partial_volume:
+                volume_change = 'N/A'
             if english:
                 prompt += f"""
 ### Volume and Price Change
@@ -5236,6 +5312,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 - 成交量较昨日变化：{volume_change}倍
 - 价格较昨日变化：{context.get('price_change_ratio', 'N/A')}%
 """
+            if partial_volume:
+                prompt += ("\nIntraday cumulative volume and yesterday's full-session volume use different time windows. Do not derive shrinkage/expansion or investor intent; provider volume ratio is a separate metric.\n"
+                           if english else "\n当前为盘中累计量，与昨日全天量口径不同，禁止据此推断缩量、放量或主力意图；接口实时量比是另一种口径。\n")
             parsed_volume_change = _safe_float(volume_change, default=math.nan)
             if math.isfinite(parsed_volume_change) and parsed_volume_change > 10 and english:
                 prompt += """

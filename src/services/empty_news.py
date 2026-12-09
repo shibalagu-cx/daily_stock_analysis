@@ -33,6 +33,8 @@ def guard_news_claims(result, *, max_age_days=3, now=None):
     import re
     from copy import deepcopy
     from datetime import datetime, timedelta
+    from urllib.parse import urlparse
+    from src.search_service import SearchService
     from src.core.trading_calendar import get_market_for_stock, get_market_now
 
     dashboard = getattr(result, "dashboard", None)
@@ -46,19 +48,36 @@ def guard_news_claims(result, *, max_age_days=3, now=None):
     now = now or get_market_now(get_market_for_stock(getattr(result, "code", "")))
     english = getattr(result, "report_language", "zh") == "en"
     sources = []
+    pending_regulatory = []
+    confirmed_regulatory_terms = set()
+    regulatory = re.compile(r"警示函|问询函|监管措施|行政处罚|处罚|立案|退市|造假|regulatory warning|regulatory inquiry|penalty|investigation", re.I)
     for source in dashboard.get("news_sources") or []:
-        if not isinstance(source, dict) or source.get("dimension") not in {"latest_news", "announcements", "risk_check"}:
+        if not isinstance(source, dict):
+            continue
+        surface = " ".join(str(source.get(k) or "") for k in ("title", "snippet"))
+        identity = any(str(v).casefold() in surface.casefold() for v in (getattr(result, "code", ""), getattr(result, "name", "")) if v)
+        if not identity and source.get("relevance_category") != "direct_company_news":
             continue
         try:
             day = datetime.fromisoformat(str(source.get("published_date")).replace("Z", "+00:00")).date()
         except ValueError:
+            day = None
+        recent = day is not None and now.date() - timedelta(days=max(1, int(max_age_days))) <= day <= now.date()
+        dimension_ok = source.get("dimension") in {"latest_news", "announcements", "risk_check"}
+        terms = {term.casefold() for term in regulatory.findall(surface)}
+        try:
+            host = (urlparse(str(source.get("url") or "")).hostname or "").lower()
+        except ValueError:
+            host = ""
+        official = any(host == allowed or host.endswith("." + allowed) for allowed in SearchService._OFFICIAL_SOURCE_HOSTS)
+        if terms and not (official and recent and dimension_ok):
+            pending_regulatory.append(dict(source))
             continue
-        if not now.date() - timedelta(days=max(1, int(max_age_days))) <= day <= now.date():
+        if not recent or not dimension_ok:
             continue
-        surface = " ".join(str(source.get(k) or "") for k in ("title", "snippet"))
-        identity = any(str(v).casefold() in surface.casefold() for v in (getattr(result, "code", ""), getattr(result, "name", "")) if v)
-        if identity or source.get("relevance_category") == "direct_company_news":
-            sources.append((day.isoformat(), surface.lower()))
+        if official:
+            confirmed_regulatory_terms.update(terms)
+        sources.append((day.isoformat(), surface.lower()))
     event_terms = {
         "positive_catalysts": ("回购", "中标", "签约", "合同", "获批", "订单", "分红", "增持", "预增", "扭亏", "良率", "量产", "投产", "专利", "buyback", "repurchase", "contract", "approval", "dividend", "yield", "order", "patent", "guidance"),
         "risk_alerts": ("减持", "处罚", "立案", "诉讼", "预亏", "亏损", "解禁", "违约", "penalty", "lawsuit", "loss", "investigation", "share sale", "unlock", "default"),
@@ -80,21 +99,63 @@ def guard_news_claims(result, *, max_age_days=3, now=None):
                 removed += 1
                 continue
             if (field == "risk_alerts" and technical.search(text)
+                    and not regulatory.search(text)
                     and not re.search(r"减持|处罚|立案|诉讼|解禁|违约|penalty|lawsuit|investigation", text, re.I)):
                 kept.append(text)
                 continue
             dates = re.findall(r"20\d{2}-\d{2}-\d{2}", text)
             matching = [surface for day, surface in sources if day in dates]
-            if matching and any(term in text.lower() and any(term in s for s in matching) for term in terms):
+            regulatory_supported = field == "risk_alerts" and any(
+                term.casefold() in surface for term in regulatory.findall(text) for surface in matching)
+            if matching and (regulatory_supported or any(term in text.lower() and any(term in s for s in matching) for term in terms)):
                 kept.append(text)
             else:
                 removed += 1
         intel[field] = kept
-    if removed or not sources:
+    if pending_regulatory:
+        dashboard["pending_regulatory_sources"] = pending_regulatory
+        pending_terms = {term.casefold() for source in pending_regulatory
+                         for term in regulatory.findall(" ".join(str(source.get(k) or "") for k in ("title", "snippet")))} - confirmed_regulatory_terms
+        notice = ("Regulatory search leads await original-disclosure/date verification; they are not confirmed company penalties."
+                  if english else "监管相关检索线索的原始公告和日期尚待核验，不作为已确认的公司处罚或重大利空。")
+        dashboard["regulatory_verification_notice"] = notice
+        original = dashboard.setdefault("news_guarded_original_text", {})
+        def pending_text(value):
+            return isinstance(value, str) and any(term.casefold() in pending_terms for term in regulatory.findall(value))
+        for node_name in ("intelligence", "core_conclusion"):
+            node = dashboard.get(node_name)
+            if not isinstance(node, dict):
+                continue
+            for key, value in list(node.items()):
+                if pending_text(value):
+                    original.setdefault(f"{node_name}.{key}", value)
+                    node[key] = notice
+                elif key == "position_advice" and isinstance(value, dict):
+                    for subkey, text in list(value.items()):
+                        if pending_text(text):
+                            original.setdefault(f"{node_name}.{key}.{subkey}", text)
+                            value[subkey] = notice
+        battle = dashboard.get("battle_plan")
+        if isinstance(battle, dict) and isinstance(battle.get("action_checklist"), list):
+            original.setdefault("action_checklist", list(battle["action_checklist"]))
+            battle["action_checklist"] = ["⚠️ " + notice if pending_text(item) else item for item in battle["action_checklist"]]
+        for attr in ("news_summary", "risk_warning", "analysis_summary", "buy_reason", "key_points"):
+            value = getattr(result, attr, None)
+            if pending_text(value):
+                original.setdefault(attr, value)
+                setattr(result, attr, notice)
+        audit = dashboard.get("agent_disagreement_explanation")
+        if audit is not None and pending_text(str(audit)):
+            original["agent_disagreement_explanation"] = audit
+            dashboard.pop("agent_disagreement_explanation", None)
+    if removed or not sources or pending_regulatory:
         dashboard["news_verification_note"] = (
             f"Search checked as of {now:%Y-%m-%d %H:%M}: {len(sources)} recent company sources; no match does not establish absence of risk. Background and ungrounded claims are excluded from event alerts."
             if english else f"检索核验截至 {now:%Y-%m-%d %H:%M}：近窗口内公司来源 {len(sources)} 条；未命中不等于不存在风险。背景介绍及缺少来源支撑的表述不列为事件警报或利好催化。"
         )
+        if pending_regulatory:
+            dashboard["news_verification_note"] += (f" Pending regulatory leads: {len(pending_regulatory)}."
+                                                   if english else f" 待核验监管线索 {len(pending_regulatory)} 条。")
     if not english:
         battle = dashboard.get("battle_plan") or {}
         if isinstance(battle, dict) and isinstance(battle.get("action_checklist"), list):

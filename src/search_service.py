@@ -3615,7 +3615,9 @@ class SearchService:
                 company_dimension = dimension in {"latest_news", "announcements", "risk_check"} and not cls.is_index_or_etf(stock_code, stock_name)
                 direct = item.relevance_category == cls._DIRECT_NEWS_CATEGORY and (item.relevance_score or 0) > 0
                 names_company = bool(stock_code and stock_code in title or stock_name and stock_name in title)
-                primer = bool(re.search(r"股票代码.*主营业务|主营业务.*一文看懂|股票代码.*一文看懂|^.{0,20}公司简介[：:]", title))
+                primer = bool(re.search(r"股票代码.*主营业务|主营业务.*一文看懂|股票代码.*一文看懂|股票.{0,16}怎么样[？?]|公司背景.*(?:全解析|一文)|^.{0,20}公司简介[：:]|company profile|stock overview", title, re.I))
+                undated_material_risk = not item.published_date and bool(re.search(
+                    r"商誉|减值|计提|巨亏|财务造假|退市|资产冻结|impairment|write.off|financial fraud|delisting", title + " " + (item.snippet or ""), re.I))
                 roundup = bool(stock_code and stock_code != "market" and not cls.is_index_or_etf(stock_code, stock_name)
                                and re.search(r"牛市早报|市场早报|财经早报|财经早餐|市场晚报", title))
                 # Explicit original publication dates and dated article URL paths
@@ -3632,7 +3634,7 @@ class SearchService:
                                             for d in original_dates)
                     except ValueError:
                         date_conflict = bool(original_dates)
-                if garbled or secondary_ai or old_undated or market_noise or primer or roundup or date_conflict or (company_dimension and (not direct or (foreign_codes and not names_company))):
+                if garbled or secondary_ai or old_undated or market_noise or primer or roundup or date_conflict or undated_material_risk or (company_dimension and (not direct or (foreign_codes and not names_company))):
                     dropped_low_quality += 1
                     continue
             is_official_source = cls._is_trusted_official_news_source(item)

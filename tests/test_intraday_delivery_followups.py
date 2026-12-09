@@ -31,6 +31,119 @@ NOW = datetime(2026, 12, 3, 14, 57, tzinfo=TZ)
 CODES = ["000001", "399001", "399006", "000688", "000016", "000300"]
 
 
+@pytest.mark.parametrize("action", ["buy", "hold", "watch"])
+def test_conflicting_conditional_points_are_withheld_for_all_actions_without_losing_raw_data(action):
+    import copy
+    from src.analyzer import validate_sniper_price_sanity
+    from src.utils.sniper_points import extract_sniper_points
+    raw = {"ideal_buy": "4.94元", "stop_loss": "4.94元", "take_profit": "5.07元"}
+    original = {"battle_plan": {"sniper_points": copy.deepcopy(raw)}}
+    result = AnalysisResult(code="600001", name="样本", sentiment_score=50, trend_prediction="震荡",
+        operation_advice="观望", decision_type="buy" if action == "buy" else "hold", action=action,
+        raw_response=original, dashboard=original)
+    warnings = validate_sniper_price_sanity(result, emit_log=False)
+    assert "stop_loss_above_ideal_buy" in warnings
+    assert result.get_sniper_points() == {} and all(value is None for value in extract_sniper_points(result).values())
+    assert result.dashboard["data_perspective"]["price_sanity"]["raw_sniper_points"] == raw
+    assert result.raw_response == original
+    assert validate_sniper_price_sanity(result, emit_log=False) == warnings
+    result.dashboard["news_sources"] = []
+    from src.services.empty_news import guard_news_claims
+    guard_news_claims(result, now=NOW)
+    assert "点位校验" in format_report_evidence(result)
+
+
+@pytest.mark.parametrize("sequence,invalid", [("跌破4.50元再失守4.80元", True), ("跌破4.80元再失守4.50元", False)])
+def test_downside_condition_order_is_checked_without_guessing_new_prices(sequence, invalid):
+    from src.analyzer import validate_sniper_price_sanity
+    points = {"ideal_buy": "6元", "stop_loss": f"4元（若{sequence}则复核）", "take_profit": "8元"}
+    result = AnalysisResult(code="600001", name="样本", sentiment_score=50, trend_prediction="震荡", operation_advice="观望",
+        dashboard={"battle_plan": {"sniper_points": points.copy()}})
+    warnings = validate_sniper_price_sanity(result, emit_log=False)
+    assert ("reversed_downside_conditions" in warnings) == invalid
+    assert result.get_sniper_points() == ({} if invalid else points)
+
+
+def test_ma_condition_conflict_cannot_be_restored_from_old_markdown_in_share_image():
+    from src.analyzer import validate_sniper_price_sanity
+    from src.share_image import build_share_image_html
+    result = AnalysisResult(code="600001", name="样本", sentiment_score=50, trend_prediction="震荡", operation_advice="持有",
+        dashboard={"battle_plan": {"sniper_points": {"ideal_buy": "6元", "stop_loss": "4元；跌破MA5且进一步失守MA20", "take_profit": "8元"}}})
+    assert "reversed_downside_conditions" in validate_sniper_price_sanity(result, {"ma5": 4.94, "ma20": 4.99}, emit_log=False)
+    html = build_share_image_html("# 样本 600001 分析报告\n\n### 作战计划\n\n| 点位类型 | 价格 |\n| --- | --- |\n| 理想买入点 | 6.00 |\n| 止损位 | 4.00 |\n| 目标位 | 8.00 |\n",
+        structured_payload={"name": result.name, "code": result.code, "dashboard": result.dashboard})
+    assert 'class="metric sniper' not in html
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_unfinished_volume_never_claims_full_day_shrinkage_or_investor_intent(partial):
+    import pandas as pd
+    from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult, VolumeStatus
+    from src.analyzer import normalize_intraday_volume_claims
+    frame = pd.DataFrame({"close": [10.0] * 6 + [9.9], "volume": [1000] * 6 + [100], "is_partial_bar": [False] * 6 + [partial]})
+    trend = TrendAnalysisResult(code="600001")
+    StockTrendAnalyzer.__new__(StockTrendAnalyzer)._analyze_volume(frame, trend)
+    assert "洗盘" not in trend.volume_trend
+    assert (trend.volume_status == VolumeStatus.PARTIAL) == partial
+    assert (trend.volume_ratio_5d is None) == partial
+    result = AnalysisResult(code="600001", name="样本", sentiment_score=50, trend_prediction="震荡", operation_advice="观望",
+        dashboard={"battle_plan": {"action_checklist": ["⚠️ 量能：较昨日0.1倍，确认缩量"]}})
+    normalize_intraday_volume_claims(result, {"today": {"is_partial_bar": partial}, "realtime": {"volume_ratio": 1.95}})
+    if partial:
+        assert "0.1倍" not in str(result.dashboard["battle_plan"])
+        assert result.dashboard["data_perspective"]["volume_analysis"]["volume_ratio"] == 1.95
+        assert "不可与昨日全天量直接比较" in format_report_evidence(result)
+    else:
+        assert "0.1倍" in str(result.dashboard["battle_plan"])
+
+
+@pytest.mark.parametrize("value", [None, float("nan"), float("inf"), -1])
+def test_missing_or_corrupt_volume_is_not_zero_or_shrink_confirmation(value):
+    import pandas as pd
+    from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult, VolumeStatus
+    frame = pd.DataFrame({"close": [10.] * 7, "volume": [1000.] * 6 + [value]})
+    result = TrendAnalysisResult(code="600001")
+    StockTrendAnalyzer.__new__(StockTrendAnalyzer)._analyze_volume(frame, result)
+    assert result.volume_ratio_5d is None and result.volume_status == VolumeStatus.UNAVAILABLE
+
+
+@pytest.mark.parametrize("url,date,dimension,official", [
+    ("https://example.com/article", "2026-12-03", "risk_check", False),
+    ("https://www.sse.com.cn/disclosure/fixture", "2026-12-03", "risk_check", True),
+    ("https://www.sse.com.cn/disclosure/fixture", None, "earnings", False),
+])
+def test_regulatory_warning_is_consistent_across_risks_summary_checklist_and_sources(url, date, dimension, official):
+    import copy
+    from src.services.empty_news import guard_news_claims
+    dashboard = {"news_sources": [{"title": "样本600001收到警示函", "url": url, "published_date": date,
+        "source": "fixture", "dimension": dimension}], "intelligence": {"sentiment_summary": "警示函带来信披风险",
+        "risk_alerts": ["2026-12-03：样本收到警示函。"]}, "battle_plan": {"action_checklist": ["⚠️ 检索到警示函，风险待查"]},
+        "core_conclusion": {"one_sentence": "警示函构成确定利空"}}
+    result = AnalysisResult(code="600001", name="样本", sentiment_score=50, trend_prediction="震荡", operation_advice="观望", dashboard=copy.deepcopy(dashboard), raw_response="original")
+    guard_news_claims(result, now=NOW)
+    assert result.raw_response == "original"
+    if official:
+        assert result.dashboard["intelligence"]["risk_alerts"] == dashboard["intelligence"]["risk_alerts"]
+        assert "pending_regulatory_sources" not in result.dashboard
+    else:
+        assert result.dashboard["intelligence"]["risk_alerts"] == []
+        assert "尚待核验" in result.dashboard["intelligence"]["sentiment_summary"]
+        assert "尚待核验" in str(result.dashboard["battle_plan"]["action_checklist"])
+        assert "待核验监管线索" in format_report_evidence(result)
+        assert result.dashboard["news_guarded_original_text"]["core_conclusion.one_sentence"] == dashboard["core_conclusion"]["one_sentence"]
+        guard_news_claims(result, now=NOW)
+        assert result.dashboard["news_guarded_original_text"]["core_conclusion.one_sentence"] == dashboard["core_conclusion"]["one_sentence"]
+
+
+@pytest.mark.parametrize("title", ["大洋电机商誉坍塌计提超20亿", "东方新能股票002310怎么样？公司背景与基本面全解析"])
+def test_undated_material_risk_and_company_primers_are_not_fresh_background(title):
+    item = SearchResult(title=title, snippet="样本", url="https://example.com/article", source="fixture",
+                        relevance_category="direct_company_news", relevance_score=100)
+    original = SearchResponse(query="offline", results=[item], provider="fixture")
+    filtered = SearchService._filter_ranked_news_for_context(original, log_scope="offline", stock_code="002310", dimension="earnings")
+    assert filtered.results == [] and original.results == [item]
+
+
 @pytest.fixture(autouse=True)
 def no_live_requests(monkeypatch):
     attempts = []

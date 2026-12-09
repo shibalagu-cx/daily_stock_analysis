@@ -203,6 +203,22 @@ Tushare 历史统计按已确认的 `trade_date` 获取全市场日线，不使�
 
 降级报告保持原有六节顺序；无有效新闻时第五节明确说明空结果，核验清单放在第六节风险提示下，不新增第七节。集合竞价提醒仅用于当日盘前，盘中与盘后不沿用该提醒。Fallback reports retain six ordered sections, explicitly disclose empty news and keep verification checks inside section six; auction reminders appear only in the current pre-market session.
 
+### 股票边界与结论一致性
+
+企业微信完整版按股票标题硬分组，不把不同股票拼到一条消息。单股超预算时按完整句子续页，每个续页重复股票名称、代码和该股页码；报告总览只随首股发送。无法安全拆分的超长句仅将所属股票转为完整文本附件，其他股票继续发送。发送结果不确定时不改走附件重复发送；Markdown 4096 字节硬上限、默认 4000 字节预算及 text 2000 字节预算保持不变。
+
+中性或冲突的资金信号不作为洗盘证据，也不单独把卖出结论软化为持有。靠近支撑的回调使用观望与待确认措辞。盘中 K 线显式标记为未完成：累计量不与昨日全天量或过去五日全天均量直接比较，不据此确认缩量、放量或主力意图；缺失的全天量比为 null，不是 0，不获得量能加分。接口实时量比作为另一种带来源的参考保留。普通和 Agent 的上下文、公开检查项及报告使用同一口径。
+
+成交量缺失、非有限值、负值或历史样本不足时显示“量能数据不足”，不默认量能正常；真实零成交保留为零，也不作为缩量回调加分。Missing, non-finite, negative or insufficient volume observations are unavailable, rather than normal volume. Observed zero turnover remains zero and earns no shrink-volume confirmation.
+
+持有/观望中的条件买入计划也执行价位关系和下行条件顺序校验。冲突时撤下该组具体买入/止损/目标及相关仓位计划，显示待复核提示，不补造新价格；原始点位保存在 price_sanity.raw_sniper_points，原始模型响应不改写。DecisionSignal 和分享图不得从原始响应恢复已撤下的价位。
+
+监管警示/问询等线索需有合格日期和原始披露来源，才作为当前已确认事件；其他来源或时效未明的线索保留链接并统一标记待核验。风险列表、情绪摘要、核心结论和检查项同步处理，原始文字留在内部诊断字段。无日期的重大减值/商誉/造假等风险稿及公司百科不进入近期分析上下文。汇总三分类中的 hold 桶显示为“中性”，包含持有与观望，不把二者统称为观望；单股实际动作不因此改变。
+
+Full WeChat reports use hard stock boundaries, repeat the stock identity on continuations, and attach only the affected stock when a sentence cannot fit. Uncertain delivery is never retried as an attachment. Existing UTF-8 budgets remain. Neutral/conflicting flow cannot establish a shakeout or independently soften a sell call. Partial-session cumulative volume is not a full-day comparison, contributes no daily-volume confirmation and keeps the missing ratio as null; provider-normalized volume ratios remain separate references. Both pipelines and renderers share this contract.
+
+Conditional plans in hold/watch reports are checked too. Conflicting levels are withheld without invented replacements, raw points are retained for diagnostics, and downstream signals/images cannot restore them. Regulatory leads lacking eligible primary-disclosure/date evidence are consistently labelled pending across all public fields. Undated material financial risks and company primers do not become recent evidence. The existing three-way hold summary bucket is labelled Neutral; individual actions retain their own labels. No configuration, dependency or database migration is added.
+
 After the manual full acceptance run, completed-session snapshots retain only same-session, closing-time supplements whose prices and changes agree. Each PE/PB/volume-ratio/turnover field keeps its own provenance; auction, undated and cross-session observations stay separate. Missing references are explained, and price verification does not imply double-checked valuations. The shared financial evidence block always exposes the structured core, period basis, currency, source and missing reasons; known cumulative AkShare statements are never described as a single quarter.
 
 Admission rejects landing pages, business primers, generic automated valuations, company-search market roundups and conflicting original/index dates. Both pipelines check dated company-event support before persistence; search limitations and technical observations remain distinct from news events, while raw model responses survive. Market commentary is labelled explicitly. Tushare historical breadth requests use the confirmed trade date without realtime wildcards or another calendar request, recover at most one extra page and reject duplicate/truncated coverage. Existing time budgets and independent-source requirements stay intact. Fallback reports preserve verified index facts and unverified ranking references, explain source failures and list follow-up checks, without inventing full-market turnover, scores or allocations. No new configuration, dependency, credential or migration is needed; no additional live call is implied by offline validation.

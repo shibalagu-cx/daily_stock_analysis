@@ -545,7 +545,8 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
         self.assertEqual(enhanced["yesterday"]["date"], "2026-11-12")
         self.assertEqual(enhanced["yesterday"]["close"], 208000.0)
         self.assertEqual(enhanced["price_change_ratio"], -0.12)
-        self.assertEqual(enhanced["volume_change_ratio"], 0.45)
+        self.assertIsNone(enhanced["volume_change_ratio"])
+        self.assertEqual(enhanced["volume_comparison_basis"], "intraday_partial")
 
         snapshot = GeminiAnalyzer.__new__(GeminiAnalyzer)._build_market_snapshot(enhanced)
         self.assertEqual(snapshot["prev_close"], "208000.00")
@@ -627,7 +628,8 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
 
         self.assertEqual(enhanced["yesterday"]["date"], "2026-11-12")
         self.assertEqual(enhanced["price_change_ratio"], -0.12)
-        self.assertEqual(enhanced["volume_change_ratio"], 0.45)
+        self.assertIsNone(enhanced["volume_change_ratio"])
+        self.assertEqual(enhanced["volume_comparison_basis"], "intraday_partial")
         self.assertEqual(enhanced["today"]["pct_chg"], -0.12)
 
     def test_yfinance_recomputes_derived_indicators_after_history_override(self) -> None:

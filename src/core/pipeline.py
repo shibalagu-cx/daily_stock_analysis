@@ -37,6 +37,7 @@ from src.analyzer import (
     normalize_chip_structure_availability,
     populate_decision_action_fields,
     stabilize_decision_with_structure,
+    normalize_intraday_volume_claims,
     validate_sniper_price_sanity,
 )
 from src.notification import NotificationService, NotificationChannel
@@ -1215,6 +1216,7 @@ class StockAnalysisPipeline:
                     if not isinstance(result.dashboard, dict):
                         result.dashboard = {}
                     result.dashboard["news_sources"] = news_sources
+                normalize_intraday_volume_claims(result, enhanced_context)
                 guard_news_claims(result, max_age_days=getattr(self.config, "news_max_age_days", 3))
                 self._append_daily_data_source(result, context, analysis_target)
 
@@ -1463,6 +1465,8 @@ class StockAnalysisPipeline:
                 realtime_today['estimated_fields'] = estimated_fields
                 if isinstance(market_phase_context, dict) and "is_partial_bar" in market_phase_context:
                     realtime_today['is_partial_bar'] = market_phase_context.get("is_partial_bar")
+                else:
+                    realtime_today['is_partial_bar'] = build_market_phase_context(market=market_code, current_time=market_now).is_partial_bar
                 if fetched_at is not None:
                     realtime_today['fetched_at'] = fetched_at
                 if provider_timestamp is not None:
@@ -1531,6 +1535,9 @@ class StockAnalysisPipeline:
             )
         )
 
+        if (enhanced.get('today') or {}).get('is_partial_bar') is True:
+            enhanced['volume_comparison_basis'] = 'intraday_partial'
+            enhanced['volume_change_ratio'] = None
         return enhanced
 
     def _attach_belong_boards_to_fundamental_context(
@@ -2162,6 +2169,7 @@ class StockAnalysisPipeline:
 
             if result:
                 guard_unverified_result(result, realtime_quote)
+                normalize_intraday_volume_claims(result, initial_context)
                 guard_news_claims(result, max_age_days=getattr(self.config, "news_max_age_days", 3))
                 self._append_daily_data_source(
                     result,
@@ -3273,6 +3281,7 @@ class StockAnalysisPipeline:
                 df.loc[idx, 'amount'] = amt
             if pct is not None:
                 df.loc[idx, 'pct_chg'] = pct
+            df.loc[idx, 'is_partial_bar'] = build_market_phase_context(market=market, current_time=market_now).is_partial_bar
         else:
             # 追加一行虚拟的当日实时 K 线。
             new_row = {
@@ -3285,6 +3294,7 @@ class StockAnalysisPipeline:
                 'volume': vol,
                 'amount': amt,
                 'pct_chg': pct,
+                'is_partial_bar': build_market_phase_context(market=market, current_time=market_now).is_partial_bar,
             }
             new_df = pd.DataFrame([new_row])
             df = pd.concat([df, new_df], ignore_index=True)

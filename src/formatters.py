@@ -282,7 +282,21 @@ def strip_hidden_markdown_metadata(markdown_text: str) -> str:
     )
 
 
-def chunk_content_by_sentences(content: str, max_bytes: int) -> List[str]:
+def split_stock_report_sections(content: str) -> List[tuple[str, str]]:
+    """Find renderer-owned stock headings; keep the report prefix/footer intact."""
+    pattern = re.compile(
+        r"(?m)^(#{2,3} [🟢🟡🔴⚪🟠🔵][^\n]*?[（(](?:[A-Za-z^][A-Za-z0-9.^:_=\-]{0,24}|\d{4,6}(?:\.[A-Za-z]{1,4})?)[)）][^\n]*)$"
+    )
+    matches = list(pattern.finditer(content))
+    sections = []
+    for index, match in enumerate(matches):
+        start = 0 if index == 0 else match.start()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
+        sections.append((match.group(1).strip(), content[start:end]))
+    return sections
+
+
+def chunk_content_by_sentences(content: str, max_bytes: int, *, continuation_heading: str = "") -> List[str]:
     """Lossless UTF-8 pagination; never cut an indivisible sentence.
 
     Oversized sentences raise so transports can use a file attachment instead.
@@ -290,6 +304,20 @@ def chunk_content_by_sentences(content: str, max_bytes: int) -> List[str]:
     if max_bytes < MIN_MAX_BYTES:
         raise ValueError("Message budget is too small")
     budget = max_bytes - PAGE_MARKER_SAFE_BYTES
+    if continuation_heading and _bytes(content) > budget:
+        # Reserve a full stock heading on every continuation before splitting.
+        # Generic callers retain their original lossless pagination contract.
+        reserve = _bytes(continuation_heading + " · 9999/9999\n\n")
+        parts = chunk_content_by_sentences(content, max_bytes - reserve)
+        if len(parts) > 1:
+            parts = [part.removesuffix(_page_marker(index, len(parts))) for index, part in enumerate(parts)]
+        pages = [part if index == 0 and continuation_heading in part else f"{continuation_heading} · {index + 1}/{len(parts)}\n\n{part}"
+                 for index, part in enumerate(parts)]
+        if len(pages) > 1:
+            pages = [part + _page_marker(index, len(pages)) for index, part in enumerate(pages)]
+        if any(_bytes(page) > max_bytes for page in pages):
+            raise ValueError("Stock heading and complete sentence exceed the message budget")
+        return pages
 
     def split(text: str, level: int = 0) -> List[str]:
         if _bytes(text) <= budget:
@@ -383,6 +411,13 @@ def format_report_evidence(result, language="zh") -> str:
         return ""
     english = language != "zh"
     lines = []
+    perspective = dashboard.get("data_perspective")
+    sanity = perspective.get("price_sanity") if isinstance(perspective, dict) else None
+    if isinstance(sanity, dict) and sanity.get("suppressed") and sanity.get("public_notice"):
+        lines.append("⚠️ " + str(sanity["public_notice"]))
+    volume = dashboard.get("volume_comparison") or {}
+    if volume.get("notice"):
+        lines.append(str(volume["notice"]))
     quality = dashboard.get("quote_validation")
     if isinstance(quality, dict) and quality.get("session_date"):
         label = "Expected session / feed" if english else "期望交易日 / 数据源"
@@ -421,6 +456,8 @@ def format_report_evidence(result, language="zh") -> str:
         lines.extend(["", financial])
     if dashboard.get("news_verification_note"):
         lines.extend(["", str(dashboard["news_verification_note"])])
+    if dashboard.get("regulatory_verification_notice"):
+        lines.extend(["", "⚠️ " + str(dashboard["regulatory_verification_notice"])])
     references = []
     seen = set()
     for item in dashboard.get("news_sources") or []:
@@ -447,6 +484,8 @@ def format_report_evidence(result, language="zh") -> str:
         kind = ("Research/earnings background" if english else "研报/业绩背景") if background else ("News/announcement" if english else "新闻/公告")
         if item.get("dimension") == "industry":
             kind = "Industry background" if english else "行业背景"
+        if any(pending.get("url") == url for pending in dashboard.get("pending_regulatory_sources") or []):
+            kind = "Unverified regulatory lead" if english else "待核验监管线索"
         date_text = item.get("published_date") or ("Date unknown" if english else "发布日期未知")
         safe_url = quote(url, safe=":/?&=%#@+;,$!~*")
         references.append(f"- [{escape(item.get('title') or url)}]({safe_url}) — {escape(item.get('source')) or 'N/A'} | {escape(date_text)} | {kind}")

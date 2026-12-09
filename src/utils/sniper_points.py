@@ -73,6 +73,12 @@ def parse_sniper_value(value: Any) -> Optional[float]:
 def extract_sniper_points(result: Any) -> Dict[str, Optional[float]]:
     """Extract normalized sniper-point prices from a completed analysis result."""
 
+    dashboard = getattr(result, "dashboard", None)
+    perspective = dashboard.get("data_perspective") if isinstance(dashboard, Mapping) else None
+    sanity = perspective.get("price_sanity") if isinstance(perspective, Mapping) else None
+    if isinstance(sanity, Mapping) and sanity.get("suppressed"):
+        return {key: None for key in SNIPER_KEYS}
+
     raw_points: Mapping[str, Any] = {}
 
     if hasattr(result, "get_sniper_points"):
