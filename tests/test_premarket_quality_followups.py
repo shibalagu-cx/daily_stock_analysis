@@ -144,6 +144,22 @@ def test_market_fallback_preserves_verified_facts_and_explains_stats_failure():
     assert "后续核验清单" in text and "仓位0" not in text
 
 
+@pytest.mark.parametrize("hour", [8, 14, 18])
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("with_news", [False, True])
+def test_fallback_sections_remain_ordered_with_empty_news_in_every_session(hour, language, with_news):
+    value = analyzer(language)
+    news = [SearchResult(title="样本公司回购公告", snippet="", url="https://example.com/article", source="fixture")]
+    with patch("src.market_analyzer.get_market_now", return_value=NOW.replace(hour=hour)):
+        text = value._generate_unverified_review(MarketOverview(date="2026-12-03"), news if with_news else [])
+    headings = ["一、", "二、", "三、", "四、", "五、", "六、"] if language == "zh" else [f"### {i}." for i in range(1, 7)]
+    positions = [text.index(heading) for heading in headings]
+    assert positions == sorted(positions) and all(text.count(heading) == 1 for heading in headings)
+    assert "七、" not in text and "### 7." not in text
+    assert ("Keep today's auction" in text or "今日集合竞价" in text) == (hour == 8)
+    assert ("No eligible recent news" in text or "未取得符合检索窗口" in text) == (not with_news)
+
+
 def test_tushare_full_market_daily_uses_the_known_session_without_calendar_or_wildcard():
     from data_provider.tushare_fetcher import TushareFetcher
     value = TushareFetcher.__new__(TushareFetcher)

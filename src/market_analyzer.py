@@ -2908,13 +2908,17 @@ Market conditions can change quickly. The data above is for reference only and d
         if self.profile.has_market_stats:
             rows.extend(["", "### 4. Breadth & Liquidity" if english else "### 四、资金与情绪", stats])
         valid_news = [item for item in news or [] if self._get_news_field(item, "url")]
-        if valid_news:
-            rows.extend(["", "### 5. News Catalysts" if english else "### 五、消息催化", self._build_news_block(valid_news)])
-        rows.extend(["", "### 6. Verification Checklist" if english else "### 六、后续核验清单",
-                     "Verify full-market counts, actual turnover and sector sessions against an independent source before upgrading the assessment. Keep the opening auction separate from the previous close."
-                     if english else "补齐全市场涨跌及涨跌停家数、实际成交额与板块交易日期，完成独立来源核验后再升级判断；盘前另行核对今日集合竞价，不与昨日收盘混算。",
-                     "", "### 7. Risk Alerts" if english else "### 七、风险提示",
+        rows.extend(["", "### 5. News Catalysts" if english else "### 五、消息催化",
+                     self._build_news_block(valid_news) if valid_news else (
+                         "No eligible recent news was retrieved; older or unrelated material is not substituted."
+                         if english else "未取得符合检索窗口和质量规则的可用新闻，不用过期或无关内容替代。")])
+        checklist = ("Verify full-market counts, actual turnover and sector sessions against an independent source before upgrading the assessment."
+                     if english else "补齐全市场涨跌及涨跌停家数、实际成交额与板块交易日期，完成独立来源核验后再升级判断。")
+        if premarket:
+            checklist += (" Keep today's auction separate from the previous close." if english else " 今日集合竞价另行核对，不与昨日收盘混算。")
+        rows.extend(["", "### 6. Risk Alerts" if english else "### 六、风险提示",
                      "Wait for complete, independently verified session data." if english else "后续观察：等待完整行情、成交及市场宽度恢复，并完成独立来源交叉验证。",
+                     "", "#### Verification Checklist" if english else "#### 后续核验清单", checklist,
                      f"*{'Generated' if english else '生成时间'}: {get_market_now(self.region).strftime('%Y-%m-%d %H:%M %Z')}*"])
         return self._with_tw_index_coverage("\n".join(rows), overview)
 
