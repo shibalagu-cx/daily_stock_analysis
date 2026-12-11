@@ -272,7 +272,244 @@ def markdown_to_plain_text(markdown_text: str) -> str:
 def strip_hidden_markdown_metadata(markdown_text: str) -> str:
     """Strip hidden internal Markdown metadata lines while preserving normal refs."""
 
-    return HIDDEN_MARKDOWN_METADATA_RE.sub("", markdown_text)
+    text = HIDDEN_MARKDOWN_METADATA_RE.sub("", markdown_text)
+    # Strip only explicitly labelled system appendices from the public copy.
+    # The caller's raw report and parsed payload remain untouched.
+    return re.sub(
+        r"(?im)^[#\s【\[]*(?:结构化数据附录|structured data appendix)[^\n]*\n"
+        r"(?:[\s\S]*?^```[^\n]*\n[\s\S]*?^```[^\n]*(?:\n|$)|[\s\S]*$)",
+        "", text,
+    )
+
+
+def split_stock_report_sections(content: str) -> List[tuple[str, str]]:
+    """Find renderer-owned stock headings; keep the report prefix/footer intact."""
+    pattern = re.compile(
+        r"(?m)^(#{2,3} [🟢🟡🔴⚪🟠🔵][^\n]*?[（(](?:[A-Za-z^][A-Za-z0-9.^:_=\-]{0,24}|\d{4,6}(?:\.[A-Za-z]{1,4})?)[)）][^\n]*)$"
+    )
+    matches = list(pattern.finditer(content))
+    sections = []
+    for index, match in enumerate(matches):
+        start = 0 if index == 0 else match.start()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
+        sections.append((match.group(1).strip(), content[start:end]))
+    return sections
+
+
+def chunk_content_by_sentences(content: str, max_bytes: int, *, continuation_heading: str = "") -> List[str]:
+    """Lossless UTF-8 pagination; never cut an indivisible sentence.
+
+    Oversized sentences raise so transports can use a file attachment instead.
+    """
+    if max_bytes < MIN_MAX_BYTES:
+        raise ValueError("Message budget is too small")
+    budget = max_bytes - PAGE_MARKER_SAFE_BYTES
+    if continuation_heading and _bytes(content) > budget:
+        # Reserve a full stock heading on every continuation before splitting.
+        # Generic callers retain their original lossless pagination contract.
+        reserve = _bytes(continuation_heading + " · 9999/9999\n\n")
+        parts = chunk_content_by_sentences(content, max_bytes - reserve)
+        if len(parts) > 1:
+            parts = [part.removesuffix(_page_marker(index, len(parts))) for index, part in enumerate(parts)]
+        pages = [part if index == 0 and continuation_heading in part else f"{continuation_heading} · {index + 1}/{len(parts)}\n\n{part}"
+                 for index, part in enumerate(parts)]
+        if len(pages) > 1:
+            pages = [part + _page_marker(index, len(pages)) for index, part in enumerate(pages)]
+        if any(_bytes(page) > max_bytes for page in pages):
+            raise ValueError("Stock heading and complete sentence exceed the message budget")
+        return pages
+
+    def split(text: str, level: int = 0) -> List[str]:
+        if _bytes(text) <= budget:
+            return [text]
+        boundaries = [r"(?<=\n---\n)", r"(?=^#{1,6} )", r"(?<=\n\n)",
+                      r"(?<=\n)", r"(?<=[。！？!?])(?:[\s]*)|(?<=\.)\s+"]
+        if level == len(boundaries):
+            raise ValueError("A complete sentence exceeds the message budget")
+        # Capture delimiters to retain every byte of the original report.
+        parts = re.split(f"({boundaries[level]})", text, flags=re.MULTILINE)
+        units = []
+        for part in parts:
+            if part:
+                units.extend(split(part, level + 1))
+        return units
+
+    units = split(content)
+    # Keep a heading with the first sentence beneath it, including blank lines.
+    grouped = []
+    pending = ""
+    for unit in units:
+        if re.fullmatch(r"\s*#{1,6} [^\n]+\s*", unit) or (pending and not unit.strip()):
+            pending += unit
+            continue
+        if pending:
+            if _bytes(pending + unit) <= budget:
+                unit = pending + unit
+            else:
+                raise ValueError("Heading and complete sentence exceed the message budget")
+            pending = ""
+        grouped.append(unit)
+    if pending:
+        grouped.append(pending)
+    chunks = []
+    current = ""
+    for unit in grouped:
+        if current and _bytes(current + unit) > budget:
+            chunks.append(current)
+            current = ""
+        current += unit
+    if current:
+        chunks.append(current)
+    if len(chunks) == 1:
+        return chunks
+    return [chunk + _page_marker(i, len(chunks)) for i, chunk in enumerate(chunks)]
+
+
+def format_financial_snapshot(result, language="zh") -> str:
+    """Expose the structured financial core without relying on model selection."""
+    from src.services.quote_validation import number
+    context = getattr(result, "fundamental_context", None)
+    if not isinstance(context, dict):
+        return ""
+    earnings = context.get("earnings") or {}
+    if not isinstance(earnings, dict):
+        return ""
+    data = earnings.get("data", earnings)
+    report = data.get("financial_report") if isinstance(data, dict) else None
+    if not isinstance(report, dict) or not report:
+        return ""
+    english = language != "zh"
+    basis = {"year_to_date": "Year-to-date cumulative" if english else "年初至报告期末累计",
+             "single_quarter": "Single quarter" if english else "单季度"}.get(report.get("period_basis"),
+                 "Period basis unconfirmed; do not infer a single quarter" if english else "累计/单季口径未确认，不推断单季")
+    labels = (("revenue", "Revenue", "营收"), ("net_profit_parent", "Parent net profit", "归母净利"),
+              ("net_profit_deducted", "Recurring net profit", "扣非净利"), ("operating_cash_flow", "Operating cash flow", "经营现金流"),
+              ("roe", "ROE", "ROE"), ("debt_to_assets", "Debt/assets", "资产负债率"))
+    values = []
+    for field, en, zh in labels:
+        value = number(report.get(field))
+        text = "N/A" if value is None else f"{value:,.2f}"
+        if value is not None and field in {"roe", "debt_to_assets"}:
+            text += "%"
+        elif value is not None and not english:
+            text = f"{value / 1e8:.2f}亿" if abs(value) >= 1e8 else f"{value / 1e4:.2f}万" if abs(value) >= 1e4 else text
+        values.append(f"{en if english else zh}: {text}")
+    source = report.get("source") or ", ".join(dict.fromkeys((report.get("field_sources") or {}).values())) or "N/A"
+    lines = [f"💼 {'Financial evidence' if english else '财务核验'}: {report.get('report_date') or 'N/A'} / {basis}",
+             "; ".join(values), f"{'Financial source / currency' if english else '财务来源 / 币种'}: {source} / {report.get('currency') or 'N/A'}"]
+    if report.get("missing_reasons"):
+        lines.append(f"{'Missing reasons' if english else '缺失原因'}: {report['missing_reasons']}")
+    return "\n".join(lines)
+
+
+def format_report_evidence(result, language="zh") -> str:
+    """Render verified runtime provenance; do not extract citations from AI prose."""
+    from urllib.parse import quote, urlparse, parse_qsl
+
+    dashboard = getattr(result, "dashboard", None)
+    if not isinstance(dashboard, dict):
+        return ""
+    english = language != "zh"
+    lines = []
+    perspective = dashboard.get("data_perspective")
+    sanity = perspective.get("price_sanity") if isinstance(perspective, dict) else None
+    if isinstance(sanity, dict) and sanity.get("suppressed") and sanity.get("public_notice"):
+        lines.append("⚠️ " + str(sanity["public_notice"]))
+    volume = dashboard.get("volume_comparison") or {}
+    if volume.get("notice"):
+        lines.append(str(volume["notice"]))
+    quality = dashboard.get("quote_validation")
+    if isinstance(quality, dict) and quality.get("session_date"):
+        label = "Expected session / feed" if english else "期望交易日 / 数据源"
+        lines.append(f"📅 {label}: {quality['session_date']} / {quality.get('source') or 'N/A'}")
+        lines.append(f"{'Provider date / time' if english else '上游实际日期 / 时间'}: {quality.get('quote_date') or 'N/A'} / {quality.get('provider_timestamp') or 'N/A'}")
+        if quality.get("snapshot_kind") == "daily_close":
+            lines.append("Snapshot: completed daily bar; no realtime timestamp inferred." if english else "快照类型：已完成日线；不推定实时行情时间戳。")
+        if quality.get("status") == "verified":
+            label = "Independent verification passed" if english else "独立来源验证通过"
+            lines.append(f"✅ {label}: {quality.get('source') or 'N/A'} / {quality.get('backup_source') or 'N/A'}")
+        else:
+            reasons = {
+                "missing_provider_date": "上游行情日期缺失", "missing_provider_timestamp": "上游行情时间缺失",
+                "wrong_trading_session": "行情交易日不匹配", "stale_quote": "行情尚未更新至有效时点",
+                "backup_source_disagreement": "备用来源行情不一致", "calendar_unverified": "交易日历未确认",
+                "no_verified_independent_backup": "备用来源未完成交叉验证",
+                "invalid_ohlc": "开高低价格不完整或与现价不一致",
+                "incomplete_daily_session": "未获得完整收盘快照",
+            }
+            message = ("; ".join(quality.get("issues") or ["unverified"]) if english else
+                       "；".join(dict.fromkeys(reasons.get(issue, "行情信息不完整") for issue in quality.get("issues", []))))
+            lines.append(f"⚠️ {'Validation' if english else '验证状态'}: {message or ('unverified' if english else '未验证')}")
+    if isinstance(quality, dict):
+        supplementary = quality.get("supplementary_fields") or {}
+        labels = {"pe_ratio": "PE", "pb_ratio": "PB", "volume_ratio": "Volume ratio" if english else "量比", "turnover_rate": "Turnover rate" if english else "换手率"}
+        fields = [f"{labels[key]}: {item['value']} ({item.get('source') or 'N/A'} / {item.get('quote_date') or 'N/A'})"
+                  for key, item in supplementary.items() if key in labels and isinstance(item, dict) and item.get("value") is not None]
+        if fields:
+            lines.append(("Supplementary reference (not independently cross-checked): " if english else "估值/量价参考（非双源核验）: ") + "; ".join(fields))
+        missing = [labels[key] for key in (quality.get("supplementary_missing_reasons") or {}) if key in labels]
+        if missing:
+            lines.append(("Missing supplementary fields: " if english else "补充字段缺失: ") + ", ".join(missing)
+                         + ("; provider missing or no verified same-session reference." if english else "；上游未返回，或补充来源的交易日/时点未通过核验。"))
+    financial = format_financial_snapshot(result, language)
+    if financial:
+        lines.extend(["", financial])
+    if dashboard.get("news_verification_note"):
+        lines.extend(["", str(dashboard["news_verification_note"])])
+    if dashboard.get("regulatory_verification_notice"):
+        lines.extend(["", "⚠️ " + str(dashboard["regulatory_verification_notice"])])
+    references = []
+    seen = set()
+    for item in dashboard.get("news_sources") or []:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        if not isinstance(url, str) or any(ord(c) < 32 for c in url):
+            continue
+        try:
+            parsed = urlparse(url)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
+                continue
+            key = (parsed.netloc.lower(), parsed.path.rstrip("/"),
+                   tuple(sorted((k, v) for k, v in parse_qsl(parsed.query)
+                                if not k.lower().startswith("utm_") and k.lower() not in {"spm", "from"})))
+        except ValueError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        def escape(value):
+            return re.sub(r"([\\\[\]*_`])", r"\\\1", " ".join(str(value or "").split()))
+        background = item.get("dimension") in {"market_analysis", "earnings"}
+        kind = ("Research/earnings background" if english else "研报/业绩背景") if background else ("News/announcement" if english else "新闻/公告")
+        if item.get("dimension") == "industry":
+            kind = "Industry background" if english else "行业背景"
+        if any(pending.get("url") == url for pending in dashboard.get("pending_regulatory_sources") or []):
+            kind = "Unverified regulatory lead" if english else "待核验监管线索"
+        date_text = item.get("published_date") or ("Date unknown" if english else "发布日期未知")
+        safe_url = quote(url, safe=":/?&=%#@+;,$!~*")
+        references.append(f"- [{escape(item.get('title') or url)}]({safe_url}) — {escape(item.get('source')) or 'N/A'} | {escape(date_text)} | {kind}")
+    if references:
+        lines.extend(["", "🔗 " + ("Retrieved sources" if english else "检索来源"), *references])
+    return "\n".join(lines)
+
+
+def format_analysis_failures(results, language="zh", *, failures=None):
+    """Report incomplete targets separately; never turn them into scored results."""
+    records = list(failures or [])
+    for result in results:
+        dashboard = getattr(result, "dashboard", None)
+        if isinstance(dashboard, dict) and isinstance(dashboard.get("batch_failures"), list):
+            records.extend(dashboard["batch_failures"])
+    seen, lines = set(), []
+    for item in records:
+        if not isinstance(item, dict) or not item.get("code") or item["code"] in seen:
+            continue
+        seen.add(item["code"])
+        code = re.sub(r"[^A-Za-z0-9.^_-]", "", str(item["code"]))
+        reason = ("Analysis timed out" if language == "en" else "分析超时") if item.get("reason") == "timeout" else ("Analysis unavailable" if language == "en" else "分析未完成")
+        lines.append(f"- ❌ {code}: {reason}")
+    return ("### " + ("Incomplete targets" if language == "en" else "未完成分析的股票") + f" ({len(lines)})\n" + "\n".join(lines)) if lines else ""
 
 
 def strip_markdown_reference_definitions(markdown_text: str) -> str:

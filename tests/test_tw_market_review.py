@@ -195,7 +195,11 @@ def test_tw_daily_context_target_date_uses_taiwan_market():
 
 @pytest.mark.parametrize("regions", ["tw", "jp,tw"])
 @pytest.mark.parametrize("use_llm", [False, True])
-def test_tw_recap_round_trip_through_history_context_and_notification(isolated_db, regions, use_llm):
+def test_tw_recap_round_trip_through_history_context_and_notification(isolated_db, regions, use_llm, monkeypatch):
+    # Exercise recap persistence/rendering at an explicit completed-session time;
+    # CI may otherwise run before the open and correctly produce a pre-market title.
+    fixed_now = datetime(2026, 12, 8, 16, tzinfo=ZoneInfo("Asia/Taipei"))
+    monkeypatch.setattr("src.market_analyzer.get_market_now", lambda market=None: fixed_now)
     db, config = isolated_db
     notifier = MagicMock()
     notifier.is_available.return_value = notifier.send.return_value = True
@@ -234,7 +238,9 @@ def test_tw_recap_round_trip_through_history_context_and_notification(isolated_d
         assert "TWOII: 行情缺失" in risk_strips[-1]
         assert all("TWOII: 行情缺失" not in strip for strip in risk_strips[:-1])
         if use_llm:
-            assert '<section class="report-fallback">' not in html
+            # Unverified quotes use the deterministic report even when a model is configured.
+            llm.generate_text.assert_not_called()
+            assert "尚未交叉验证" in html
     if regions == "tw":
         assert "[dsa-market-region]: # (tw)" in notifier.send.call_args.args[0]
         service = DailyMarketContextService(

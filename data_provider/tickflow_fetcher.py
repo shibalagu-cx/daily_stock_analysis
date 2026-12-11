@@ -38,7 +38,7 @@ from .base import (
     is_st_stock,
     normalize_stock_code,
 )
-from .realtime_types import RealtimeSource, UnifiedRealtimeQuote, safe_int
+from .realtime_types import RealtimeSource, UnifiedRealtimeQuote, safe_int, market_stats_metadata
 
 
 logger = logging.getLogger(__name__)
@@ -1014,31 +1014,32 @@ class TickFlowFetcher(BaseFetcher):
                 continue
 
             ext = quote.get("ext") or {}
-            current = self._safe_float(quote.get("last_price")) or 0.0
-            prev_close = self._safe_float(quote.get("prev_close")) or 0.0
+            current = self._safe_float(quote.get("last_price"))
+            prev_close = self._safe_float(quote.get("prev_close"))
             change = self._safe_float(ext.get("change_amount"))
             if change is None:
-                change = current - prev_close if current or prev_close else 0.0
+                change = current - prev_close if current is not None and prev_close is not None else None
             amplitude = self._ratio_to_percent(ext.get("amplitude"))
-            if amplitude is None and prev_close > 0:
-                high = self._safe_float(quote.get("high")) or 0.0
-                low = self._safe_float(quote.get("low")) or 0.0
-                amplitude = (high - low) / prev_close * 100
+            if amplitude is None and prev_close and prev_close > 0:
+                high = self._safe_float(quote.get("high"))
+                low = self._safe_float(quote.get("low"))
+                amplitude = (high - low) / prev_close * 100 if high is not None and low is not None else None
 
             results.append(
                 {
                     "code": code,
+                    "provider_timestamp": self._format_provider_timestamp(quote.get("timestamp") or quote.get("time") or quote.get("ts")),
                     "name": name,
                     "current": current,
                     "change": change,
-                    "change_pct": self._ratio_to_percent(ext.get("change_pct")) or 0.0,
-                    "open": self._safe_float(quote.get("open")) or 0.0,
-                    "high": self._safe_float(quote.get("high")) or 0.0,
-                    "low": self._safe_float(quote.get("low")) or 0.0,
+                    "change_pct": self._ratio_to_percent(ext.get("change_pct")),
+                    "open": self._safe_float(quote.get("open")),
+                    "high": self._safe_float(quote.get("high")),
+                    "low": self._safe_float(quote.get("low")),
                     "prev_close": prev_close,
-                    "volume": self._safe_float(quote.get("volume")) or 0.0,
-                    "amount": self._safe_float(quote.get("amount")) or 0.0,
-                    "amplitude": amplitude or 0.0,
+                    "volume": self._safe_float(quote.get("volume")),
+                    "amount": self._safe_float(quote.get("amount")),
+                    "amplitude": amplitude,
                 }
             )
 
@@ -1132,6 +1133,10 @@ class TickFlowFetcher(BaseFetcher):
             logger.warning("[TickFlowFetcher] no valid A-share rows for market stats")
             return None
 
+        stats.update(market_stats_metadata([
+            {"provider_timestamp": self._format_provider_timestamp(q.get("timestamp") or q.get("time") or q.get("ts"))}
+            for q in quotes if q and self._is_cn_equity_symbol(str(q.get("symbol") or "").strip().upper())
+        ], source="tickflow"))
         return stats
 
     def get_sector_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:

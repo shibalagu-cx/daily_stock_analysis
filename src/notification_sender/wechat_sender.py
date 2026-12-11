@@ -11,10 +11,11 @@ import base64
 import hashlib
 import requests
 import time
+import uuid
 from typing import Optional
 
 from src.config import Config
-from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata
+from src.formatters import chunk_content_by_sentences, strip_hidden_markdown_metadata, split_stock_report_sections
 
 
 logger = logging.getLogger(__name__)
@@ -83,16 +84,38 @@ class WechatSender:
         if self._wechat_msg_type == 'text':
             max_bytes = min(self._wechat_max_bytes, 2000)  # 预留一定字节给系统/分页标记
         else:
-            max_bytes = self._wechat_max_bytes  # markdown 默认 4000 字节
+            max_bytes = min(self._wechat_max_bytes, 4096)
+
+        # A stock is a hard delivery boundary, even when two stocks would fit.
+        sections = split_stock_report_sections(sanitized_content)
+        if sections:
+            all_ok = True
+            for index, (heading, section) in enumerate(sections):
+                try:
+                    chunks = chunk_content_by_sentences(section, max_bytes, continuation_heading=heading)
+                except ValueError:
+                    accepted = self._send_report_file(section, timeout_seconds=timeout_seconds)
+                else:
+                    if len(chunks) == 1:
+                        chunks[0] += "\n\n📄 1/1"
+                    try:
+                        accepted = self._send_wechat_pages(chunks, timeout_seconds=timeout_seconds)
+                    except Exception as exc:
+                        logger.error("WeChat Work stock delivery failed error_type=%s", type(exc).__name__)
+                        accepted = False
+                all_ok = accepted and all_ok
+                if index + 1 < len(sections):
+                    time.sleep(1)
+            return all_ok
 
         # 检查字节长度，超长则分批发送
         content_bytes = len(sanitized_content.encode('utf-8'))
         if content_bytes > max_bytes:
             logger.info(f"Message exceeds limit ({content_bytes} bytes/{len(content)} chars), sending in chunks")
-            return self._send_wechat_chunked(sanitized_content, max_bytes)
+            return self._send_wechat_chunked(sanitized_content, max_bytes, timeout_seconds=timeout_seconds)
         
         try:
-            return self._send_wechat_message(sanitized_content, timeout_seconds=timeout_seconds)
+            return self._send_wechat_pages([sanitized_content], timeout_seconds=timeout_seconds)
         except Exception as e:
             logger.error(f"Failed to send WeChat Work message: {e}")
             return False
@@ -153,7 +176,7 @@ class WechatSender:
             logger.error(f"WeChat Work request failed: {response.status_code}")
             return False
         
-    def _send_wechat_chunked(self, content: str, max_bytes: int) -> bool:
+    def _send_wechat_chunked(self, content: str, max_bytes: int, *, timeout_seconds: Optional[float] = None) -> bool:
         """
         分批发送长消息到企业微信
         
@@ -166,17 +189,67 @@ class WechatSender:
         Returns:
             是否全部发送成功
         """
-        chunks = chunk_content_by_max_bytes(content, max_bytes, add_page_marker=True)
+        try:
+            chunks = chunk_content_by_sentences(content, max_bytes)
+        except ValueError:
+            return self._send_report_file(content, timeout_seconds=timeout_seconds)
+        return self._send_wechat_pages(chunks, timeout_seconds=timeout_seconds)
+
+    def _send_wechat_pages(self, chunks, *, timeout_seconds=None) -> bool:
+        """Trace each attempt without logging report text or retrying uncertain sends."""
+        delivery_id = uuid.uuid4().hex[:12]
+        report_id = hashlib.sha256("".join(chunks).encode("utf-8")).hexdigest()[:16]
         total_chunks = len(chunks)
+        logger.info("WeChat Work delivery started delivery_id=%s report_id=%s pages=%d",
+                    delivery_id, report_id, total_chunks)
         success_count = 0
         for i, chunk in enumerate(chunks):
-            if self._send_wechat_message(chunk):
-                success_count += 1
-            else:
-                logger.error(f"WeChat Work chunk {i+1}/{total_chunks} send failed")
+            status = "failed"
+            try:
+                if self._send_wechat_message(chunk, timeout_seconds=timeout_seconds):
+                    success_count += 1
+                    status = "accepted"
+            except requests.RequestException:
+                status = "unknown_transport"
+            except Exception as exc:
+                logger.error("WeChat Work page failed error_type=%s", type(exc).__name__)
+            log = logger.info if status == "accepted" else logger.error
+            payload = chunk.encode("utf-8")
+            log("WeChat Work delivery page status=%s delivery_id=%s report_id=%s page=%d/%d bytes=%d sha256=%s",
+                status, delivery_id, report_id, i + 1, total_chunks, len(payload), hashlib.sha256(payload).hexdigest())
             if i < total_chunks - 1:
                 time.sleep(1)
         return success_count == len(chunks)
+
+    def _send_report_file(self, content: str, *, timeout_seconds: Optional[float] = None) -> bool:
+        """Preserve a sentence larger than the transport limit as a UTF-8 file."""
+        from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+
+        url = urlsplit(self._wechat_url)
+        query = dict(parse_qsl(url.query))
+        query["type"] = "file"
+        upload_url = urlunsplit((url.scheme, url.netloc, url.path.rsplit("/", 1)[0] + "/upload_media",
+                                 urlencode(query), ""))
+        try:
+            response = requests.post(
+                upload_url, files={"media": ("stock-report.txt", content.encode("utf-8"), "text/plain")},
+                timeout=timeout_seconds or 10, verify=self._webhook_verify_ssl,
+            )
+            response.raise_for_status()
+            result = response.json()
+            if result.get("errcode") != 0 or not result.get("media_id"):
+                logger.error("WeChat Work report attachment status=failed stage=upload")
+                return False
+            response = requests.post(
+                self._wechat_url, json={"msgtype": "file", "file": {"media_id": result["media_id"]}},
+                timeout=timeout_seconds or 10, verify=self._webhook_verify_ssl,
+            )
+            accepted = response.status_code == 200 and response.json().get("errcode") == 0
+            logger.info("WeChat Work report attachment status=%s", "accepted" if accepted else "failed")
+            return accepted
+        except (requests.RequestException, ValueError):
+            logger.error("WeChat Work report attachment failed")
+            return False
 
     def _gen_wechat_payload(self, content: str) -> dict:
         """生成企业微信消息 payload"""

@@ -338,3 +338,8 @@ Secret 适合 token、password、webhook URL 等敏感项；Variable 适合 `WEC
 - GitHub Actions：清空或删除对应 Secret / Variable；未映射的 key 不会进入 workflow 运行进程。
 - Desktop：使用配置备份导入旧 `.env`，或在设置页清空对应渠道配置并保存。
 - 版本回退：P6/P7 新增的 `NTFY_*`、`GOTIFY_*`、路由和降噪 key 在旧版本中会被忽略；若要避免误导，应同时从 `.env` 或 Actions 配置中移除。
+
+
+## 企业微信完整报告及 UTF-8 分段
+
+企业微信完整报告移除叙述字段的固定长度限制，Markdown 每段默认 4000 字节、硬上限 4096 字节，含分页标记。按股票、章节和完整句子分段；单句超长时以完整 UTF-8 文本附件发送，不切断语句。系统解析附录只从公开消息副本隐藏。配置、降级及测试说明见 [数据质量与通知配置](analysis-quality.md)。

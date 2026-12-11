@@ -31,6 +31,8 @@ English | [简体中文](../README.md) | [繁體中文](README_CHT.md)
 
 </div>
 
+This branch includes an opt-in [daily trading workflow](analysis-quality.md#自选股交易卡与每日荐股): watchlist execution plans, up to five Shanghai/Shenzhen main-board or ChiNext candidates with a sub-CNY-10 preference, internal news analysis and a short market digest.
+
 > [!TIP]
 > 🔎 **Need stock ideas?** Open-source [AlphaSift](https://github.com/ZhuLinsen/alphasift): daily picks + strategy tracking → [**Today's picks (no install)**](https://alphasift.zhulinsen.tech/?lang=en&utm_source=dsa_readme)
 
@@ -312,3 +314,6 @@ If you use or build on this project, attribution with a link back to this reposi
 ## ⚠️ Disclaimer
 
 This project is for informational and educational purposes only. AI-generated analysis is not investment advice. Stock market investing involves risk; do your own research and consult a licensed financial advisor when needed.
+
+
+Scheduled news windows, financial timeouts, data verification and complete WeChat reports: [configuration and offline checks](analysis-quality.md#offline-verification--english-configuration-notes).

@@ -1,16 +1,25 @@
 name: 每日股票分析
+run-name: 每日股票分析 · ${{ github.event_name }} · ${{ github.event.schedule || github.event.inputs.mode || 'full' }}
 
 on:
-  # 定时触发 - 每天北京时间 18:00 (UTC 10:00)
+  # 定时触发：北京时间 08:37 盘前 / 18:17 盘后；按 cron 身份区分模式
   schedule:
-    - cron: '37 0 * * 1-5'
-    - cron: '17 10 * * 1-5'     # 周一到周五，UTC 10:00 = 北京时间 18:00
+    - cron: '37 0 * * 1'
+    - cron: '37 0 * * 2-5'
+    - cron: '17 10 * * 1-5'     # 周一到周五，UTC 10:17 = 北京时间 18:17
+    # 纯 GitHub 错峰兜底；同一计划时段只自动进入一次分析。
+    - cron: '47 0 * * 1'       # 周一 08:47
+    - cron: '57 0 * * 1'       # 周一 08:57
+    - cron: '47 0 * * 2-5'     # 周二至周五 08:47
+    - cron: '57 0 * * 2-5'     # 周二至周五 08:57
+    - cron: '27 10 * * 1-5'    # 工作日 18:27
+    - cron: '47 10 * * 1-5'    # 工作日 18:47
   
   # 手动触发
   workflow_dispatch:
     inputs:
       mode:
-        description: '运行模式'
+        description: '运行模式（full=个股+大盘；stocks-only不生成大盘）'
         required: true
         default: 'full'
         type: choice
@@ -25,6 +34,10 @@ on:
         type: boolean
 
 # 并发控制：同一时间只运行一个分析任务
+permissions:
+  contents: read
+  actions: read
+
 concurrency:
   group: stock-analysis
   cancel-in-progress: false
@@ -36,7 +49,7 @@ jobs:
     # 推荐位置仍是 Settings -> Secrets and variables -> Actions -> Repository variables。
     environment: STOCK_LIST
     # 添加超时限制，防止任务卡死
-    timeout-minutes: ${{ fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '30') }}
+    timeout-minutes: ${{ github.event_name == 'schedule' && 30 || fromJSON(vars.ANALYSIS_TIMEOUT_MINUTES || '30') }}
     
     steps:
       - name: 随机延迟（避免固定时间访问）
@@ -50,18 +63,42 @@ jobs:
         with:
           python-version: '3.11'
           cache: 'pip'
+
+      - name: 检查计划时段与重复运行
+        id: schedule-guard
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python scripts/check_analysis_schedule.py guard --context "${{ runner.temp }}/analysis-slot.json"
       
       - name: 安装依赖
+        if: steps.schedule-guard.outputs.action != 'skip'
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
           python -c "import futu; print('✅ futu SDK import OK')"
       
       - name: 创建必要目录
+        if: steps.schedule-guard.outputs.action == 'run'
         run: |
           mkdir -p data logs reports
+
+      - name: 再次检查有效启动窗口
+        id: analysis-gate
+        if: steps.schedule-guard.outputs.action == 'run'
+        run: python scripts/check_analysis_schedule.py recheck --context "${{ runner.temp }}/analysis-slot.json"
       
+      - name: 解析新闻检索模式
+        id: news-policy
+        if: steps.analysis-gate.outputs.action == 'run'
+        env:
+          NEWS_MAX_AGE_DAYS: ${{ vars.NEWS_MAX_AGE_DAYS || secrets.NEWS_MAX_AGE_DAYS || '3' }}
+          NEWS_STRATEGY_PROFILE: ${{ vars.NEWS_STRATEGY_PROFILE || secrets.NEWS_STRATEGY_PROFILE || 'short' }}
+        run: python scripts/resolve_news_policy.py
+
       - name: 执行股票分析
+        id: analysis
+        if: steps.analysis-gate.outputs.action == 'run'
         env:
           # ==========================================
           # AI 配置
@@ -443,6 +480,11 @@ jobs:
           # 运行配置 ⬅️ 新增！
           # ==========================================
           REPORT_TYPE: ${{ vars.REPORT_TYPE || secrets.REPORT_TYPE || 'simple' }}
+          # Trading cards plus one pre-market candidate batch; manual full also screens.
+          TRADING_MODE: ${{ vars.TRADING_MODE || 'true' }}
+          DAILY_RECOMMENDATION_COUNT: ${{ vars.DAILY_RECOMMENDATION_COUNT || '5' }}
+          DAILY_RECOMMENDATION_PREFERRED_PRICE: ${{ vars.DAILY_RECOMMENDATION_PREFERRED_PRICE || '10' }}
+          ANALYSIS_TRIGGER_MODE: ${{ steps.news-policy.outputs.mode }}
           REPORT_LANGUAGE: ${{ vars.REPORT_LANGUAGE || secrets.REPORT_LANGUAGE || '' }}
           REPORT_SHOW_LLM_MODEL: ${{ vars.REPORT_SHOW_LLM_MODEL || secrets.REPORT_SHOW_LLM_MODEL || 'true' }}
           SINGLE_STOCK_NOTIFY: ${{ vars.SINGLE_STOCK_NOTIFY || secrets.SINGLE_STOCK_NOTIFY || 'false' }}
@@ -454,6 +496,15 @@ jobs:
           # 系统配置
           # ==========================================
           LOG_LEVEL: INFO
+          NEWS_MAX_AGE_DAYS: ${{ steps.news-policy.outputs.days }}
+          NEWS_STRATEGY_PROFILE: ${{ steps.news-policy.outputs.profile }}
+          ENABLE_FUNDAMENTAL_PIPELINE: ${{ vars.ENABLE_FUNDAMENTAL_PIPELINE || secrets.ENABLE_FUNDAMENTAL_PIPELINE || 'true' }}
+          FUNDAMENTAL_STAGE_TIMEOUT_SECONDS: ${{ vars.FUNDAMENTAL_STAGE_TIMEOUT_SECONDS || secrets.FUNDAMENTAL_STAGE_TIMEOUT_SECONDS || '20' }}
+          FUNDAMENTAL_FETCH_TIMEOUT_SECONDS: ${{ vars.FUNDAMENTAL_FETCH_TIMEOUT_SECONDS || secrets.FUNDAMENTAL_FETCH_TIMEOUT_SECONDS || '10' }}
+          FUNDAMENTAL_RETRY_MAX: ${{ vars.FUNDAMENTAL_RETRY_MAX || secrets.FUNDAMENTAL_RETRY_MAX || '1' }}
+          ENABLE_REALTIME_TECHNICAL_INDICATORS: ${{ vars.ENABLE_REALTIME_TECHNICAL_INDICATORS || secrets.ENABLE_REALTIME_TECHNICAL_INDICATORS || 'true' }}
+          WECHAT_MAX_BYTES: ${{ vars.WECHAT_MAX_BYTES || secrets.WECHAT_MAX_BYTES || '4000' }}
+          REPORT_SUMMARY_ONLY: ${{ vars.REPORT_SUMMARY_ONLY || secrets.REPORT_SUMMARY_ONLY || 'false' }}
           MAX_WORKERS: ${{ vars.MAX_WORKERS || secrets.MAX_WORKERS || '1' }}
           PER_STOCK_TIMEOUT_SECONDS: ${{ vars.PER_STOCK_TIMEOUT_SECONDS || secrets.PER_STOCK_TIMEOUT_SECONDS }}
           # 筹码分布：默认 false（云端接口不稳定）；需启用时在 Settings → Variables 添加 ENABLE_CHIP_DISTRIBUTION=true
@@ -569,14 +620,31 @@ jobs:
           if [ "$MODE" = "market-only" ]; then
             python main.py --market-review $FORCE_RUN_ARG
           elif [ "$MODE" = "stocks-only" ]; then
+            echo "ℹ️ stocks-only：本次只生成个股报告，不执行大盘复盘；单测大盘请选择 market-only"
             python main.py --no-market-review $FORCE_RUN_ARG
           else
             python main.py $FORCE_RUN_ARG
           fi
       
+      - name: 验证自动分析结果
+        id: analysis-summary
+        if: always() && steps.schedule-guard.outcome == 'success' && steps.schedule-guard.outputs.action != 'skip'
+        env:
+          ANALYSIS_STEP_OUTCOME: ${{ steps.analysis.outcome }}
+          WECHAT_REQUIRED: ${{ secrets.WECHAT_WEBHOOK_URL != '' }}
+        run: python scripts/check_analysis_schedule.py finish --context "${{ runner.temp }}/analysis-slot.json"
+
+      - name: 发送调度异常通知
+        if: always() && steps.analysis-summary.outputs.alert == 'true'
+        env:
+          WECHAT_WEBHOOK_URL: ${{ secrets.WECHAT_WEBHOOK_URL }}
+          WECHAT_MSG_TYPE: ${{ vars.WECHAT_MSG_TYPE || secrets.WECHAT_MSG_TYPE || 'markdown' }}
+          WECHAT_MAX_BYTES: ${{ vars.WECHAT_MAX_BYTES || secrets.WECHAT_MAX_BYTES || '4000' }}
+        run: python scripts/check_analysis_schedule.py alert --context "${{ runner.temp }}/analysis-slot.json"
+
       - name: 上传分析报告
         uses: actions/upload-artifact@v6
-        if: always()
+        if: always() && steps.analysis.outcome != 'skipped' && steps.analysis.outcome != ''
         with:
           name: analysis-reports-${{ github.run_number }}
           path: |
@@ -585,11 +653,11 @@ jobs:
           retention-days: 30
       
       - name: 显示运行结果
-        if: always()
+        if: always() && steps.analysis.outcome != 'skipped' && steps.analysis.outcome != ''
         run: |
           echo ""
           echo "=========================================="
-          echo "📊 分析完成"
+          echo "📊 分析步骤结果: ${{ steps.analysis.outcome }}（是否推送请查看验证摘要）"
           echo "=========================================="
           if [ -d "reports" ] && [ "$(ls -A reports 2>/dev/null)" ]; then
             echo "生成的报告:"

@@ -1,9 +1,12 @@
 {% from '_macros.j2' import market_snapshot with context %}
 # 🎯 {{ report_date }} {{ labels.dashboard_title }}
 
-> {{ labels.analyzed_prefix }} **{{ results|length }}** {{ labels.stock_unit }} | 🟢{{ labels.buy_label }}:{{ buy_count }} 🟡{{ labels.watch_label }}:{{ hold_count }} 🔴{{ labels.sell_label }}:{{ sell_count }}
+> {{ labels.analyzed_prefix }} **{{ results|length }}** {{ labels.stock_unit }} | 🟢{{ labels.buy_label }}:{{ buy_count }} 🟡{{ labels.neutral_label }}:{{ hold_count }} 🔴{{ labels.sell_label }}:{{ sell_count }}
 {% if market_status_line %}
 {{ market_status_line }}
+{% endif %}
+{% if failure_report %}
+{{ failure_report }}
 {% endif %}
 
 ## 📊 {{ labels.summary_heading }}
@@ -245,6 +248,10 @@
 
 {% if result.data_sources and result.data_sources|trim %}
 *📋 {{ labels.data_sources_label }}：{{ result.data_sources|trim }}*
+{% endif %}
+
+{% if e.report_evidence %}
+{{ e.report_evidence }}
 {% endif %}
 
 ---

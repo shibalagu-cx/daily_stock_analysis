@@ -51,14 +51,14 @@ def _safe_float(value: Any) -> Optional[float]:
         return None
     if isinstance(value, (int, float)):
         try:
-            return float(value)
+            return float(value) if math.isfinite(float(value)) else None
         except (TypeError, ValueError):
             return None
     s = str(value).strip().replace(",", "").replace("%", "")
     if not s:
         return None
     try:
-        return float(s)
+        return float(s) if math.isfinite(float(s)) else None
     except (TypeError, ValueError):
         return None
 
@@ -102,6 +102,17 @@ def _pick_by_keywords(row: pd.Series, keywords: List[str]) -> Optional[Any]:
             val = row.get(col)
             if val is not None and str(val).strip() not in ("", "-", "nan", "None"):
                 return val
+    return None
+
+
+def _pick_financial_amount(row: pd.Series, names: List[str]) -> Optional[float]:
+    """Match amount labels exactly, excluding ratios and per-share metrics."""
+    for col in row.index:
+        label = str(col).replace("（元）", "").replace("(元)", "")
+        if label in names:
+            value = _safe_float(row[col])
+            if value is not None:
+                return value
     return None
 
 
@@ -296,18 +307,32 @@ def _extract_latest_row(df: pd.DataFrame, stock_code: str) -> Optional[pd.Series
                 series = df[col].astype(str).map(_normalize_code)
                 matched = df[series == target]
                 if not matched.empty:
-                    return matched.iloc[0]
+                    return _extract_latest_row(matched.drop(columns=code_cols), stock_code)
             except Exception:
                 continue
         return None
 
-    # Fallback: use latest row
+    # Provider ordering is not a report-period contract.
+    date_columns = [c for c in ("报告期", "报告日期", "截止日期", "统计截止日期", "日期", "end_date") if c in df]
+    if date_columns:
+        column = date_columns[0]
+        dates = pd.to_datetime(df[column].astype(str), errors="coerce")
+        eligible = dates.notna() & (dates <= pd.Timestamp.now())
+        for announcement_column in ("ann_date", "公告日期", "公告日"):
+            if announcement_column in df:
+                announced = pd.to_datetime(df[announcement_column].astype(str), errors="coerce")
+                eligible &= announced.notna() & (announced <= pd.Timestamp.now())
+        valid = df.loc[eligible]
+        if not valid.empty:
+            return valid.iloc[pd.to_datetime(valid[column].astype(str)).argmax()]
+        logger.warning("Financial rows rejected: no valid reported period")
+        return None
     return df.iloc[0]
 
 
 def _financial_abstract_row(df: pd.DataFrame) -> Optional[pd.Series]:
     """Normalize Sina's metric rows and report-period columns into one row."""
-    periods = [c for c in df.columns if re.fullmatch(r"\d{8}", str(c)) and _normalize_report_date(str(c))]
+    periods = [c for c in df.columns if re.fullmatch(r"\d{8}", str(c)) and _normalize_report_date(str(c)) and pd.Timestamp(str(c)) <= pd.Timestamp.now()]
     if not periods:
         return None
     period = max(periods, key=str)
@@ -316,6 +341,8 @@ def _financial_abstract_row(df: pd.DataFrame) -> Optional[pd.Series]:
     # separate from amounts and preserve qualifiers such as weighted ROE.
     aliases = {
         "营业总收入": ["营业总收入", "营业收入", "营业总收入(元)"],
+        "扣非净利润": ["扣非净利润", "扣除非经常性损益后的净利润", "扣非净利润(元)"],
+        "资产负债率": ["资产负债率", "资产负债率(%)"],
         "归母净利润": ["归母净利润", "归属于母公司股东的净利润", "归属净利润(元)"],
         "经营活动产生的现金流量净额": [
             "经营活动产生的现金流量净额", "经营活动产生的现金流量净额(元)", "经营现金流量净额(元)", "经营现金流量净额",
@@ -366,10 +393,11 @@ class AkshareFundamentalAdapter:
                     return df, func_name, errors
             except Exception as exc:
                 errors.append(f"{func_name}:{type(exc).__name__}")
+                logger.warning("Fundamental endpoint=%s failed=%s; trying fallback", func_name, type(exc).__name__)
                 continue
         return None, None, errors
 
-    def get_fundamental_bundle(self, stock_code: str) -> Dict[str, Any]:
+    def get_fundamental_bundle(self, stock_code: str, *, financial_only: bool = False, supplemental_only: bool = False) -> Dict[str, Any]:
         """
         Return normalized fundamental blocks from AkShare with partial tolerance.
         """
@@ -390,50 +418,60 @@ class AkshareFundamentalAdapter:
         stock_code = _normalize_code(stock_code)
         report_dates = _recent_report_dates()
 
-        # Financial indicators
-        fin_df, fin_source, fin_errors = self._call_df_candidates([
-            ("stock_financial_abstract", {"symbol": stock_code}),
-            ("stock_financial_analysis_indicator", {"symbol": stock_code}),
-            ("stock_financial_analysis_indicator", {}),
-        ])
-        result["errors"].extend(fin_errors)
-        if fin_df is not None:
-            row = _financial_abstract_row(fin_df) if "指标" in fin_df else _extract_latest_row(fin_df, stock_code)
-            if row is not None:
-                revenue_yoy = _safe_float(_pick_by_keywords(row, ["营业收入同比", "营收同比", "收入同比", "同比增长"]))
-                profit_yoy = _safe_float(_pick_by_keywords(row, ["净利润同比", "净利同比", "归母净利润同比"]))
-                roe = _safe_float(_pick_by_keywords(row, ["净资产收益率", "ROE", "净资产收益"]))
-                gross_margin = _safe_float(_pick_by_keywords(row, ["毛利率"]))
-                report_date = _normalize_report_date(_pick_by_keywords(row, _DIVIDEND_KEYWORD_MAP["report_date"]))
-                is_wide = "指标" in fin_df
-                revenue = _safe_float(
-                    row.get("营业总收入") if is_wide else _pick_by_keywords(row, ["营业总收入", "营业收入", "营收"])
-                )
-                net_profit_parent = _safe_float(
-                    row.get("归母净利润") if is_wide else _pick_by_keywords(row, ["归母净利润", "母公司股东净利润", "净利润"])
-                )
-                operating_cash_flow = _safe_float(
-                    _pick_by_keywords(row, ["经营活动产生的现金流量净额", "经营现金流", "经营活动现金流"])
-                )
-                growth_payload = {
-                    "revenue_yoy": revenue_yoy,
-                    "net_profit_yoy": profit_yoy,
-                    "roe": roe,
-                    "gross_margin": gross_margin,
-                }
-                financial_report_payload = {
-                    "report_date": report_date,
-                    "revenue": revenue,
-                    "net_profit_parent": net_profit_parent,
-                    "operating_cash_flow": operating_cash_flow,
-                    "roe": roe,
-                }
-                if any(v is not None for k, v in financial_report_payload.items() if k != "report_date"):
-                    result["earnings"]["financial_report"] = financial_report_payload
-                if any(v is not None for v in growth_payload.values()):
-                    result["growth"] = growth_payload
-                if result["growth"] or result["earnings"].get("financial_report"):
-                    result["source_chain"].append(f"growth:{fin_source}")
+        if not supplemental_only:
+            # Financial indicators
+            fin_df, fin_source, fin_errors = self._call_df_candidates([
+                ("stock_financial_abstract", {"symbol": stock_code}),
+                ("stock_financial_analysis_indicator", {"symbol": stock_code}),
+                ("stock_financial_analysis_indicator", {}),
+            ])
+            result["errors"].extend(fin_errors)
+            if fin_df is not None:
+                row = _financial_abstract_row(fin_df) if "指标" in fin_df else _extract_latest_row(fin_df, stock_code)
+                if row is not None:
+                    revenue_yoy = _safe_float(_pick_by_keywords(row, ["营业收入同比", "营收同比", "收入同比", "同比增长"]))
+                    profit_yoy = _safe_float(_pick_by_keywords(row, ["净利润同比", "净利同比", "归母净利润同比"]))
+                    roe = _safe_float(_pick_by_keywords(row, ["净资产收益率", "ROE", "净资产收益"]))
+                    gross_margin = _safe_float(_pick_by_keywords(row, ["毛利率"]))
+                    report_date = next((period for col in ("报告期", "报告日期", "截止日期", "统计截止日期", "日期")
+                                        if (period := _normalize_report_date(row.get(col))) is not None), None)
+                    revenue = _pick_financial_amount(row, ["营业总收入", "营业收入", "营收"])
+                    net_profit_parent = _pick_financial_amount(row, ["归母净利润", "归属于母公司股东的净利润", "归属于母公司股东净利润", "归属净利润"])
+                    operating_cash_flow = _pick_financial_amount(row, ["经营活动产生的现金流量净额", "经营现金流", "经营活动现金流", "经营现金流量净额"])
+                    growth_payload = {
+                        "revenue_yoy": revenue_yoy,
+                        "net_profit_yoy": profit_yoy,
+                        "roe": roe,
+                        "gross_margin": gross_margin,
+                    }
+                    financial_report_payload = {
+                        "report_date": report_date,
+                        "period_basis": "year_to_date" if fin_source == "stock_financial_abstract" else "unknown",
+                        "currency": "CNY",
+                        "revenue": revenue,
+                        "net_profit_parent": net_profit_parent,
+                        "net_profit_deducted": _pick_financial_amount(row, ["扣非净利润", "扣除非经常性损益后的净利润"]),
+                        "debt_to_assets": _safe_float(_pick_by_keywords(row, ["资产负债率"])),
+                        "source": fin_source,
+                        "operating_cash_flow": operating_cash_flow,
+                        "roe": roe,
+                    }
+                    if any(v is not None for k, v in financial_report_payload.items() if k not in {"report_date", "source", "period_basis", "currency"}):
+                        financial_report_payload["field_sources"] = {k: fin_source for k, v in financial_report_payload.items() if v is not None and k not in {"report_date", "source", "period_basis", "currency"}}
+                        financial_report_payload["missing_reasons"] = {
+                            k: "provider_field_missing" for k, v in financial_report_payload.items() if v is None
+                        }
+                        result["earnings"]["financial_report"] = financial_report_payload
+                        logger.info("Financial report stock=%s source=%s period=%s missing=%s",
+                                    stock_code, fin_source, report_date, financial_report_payload["missing_reasons"])
+                    if any(v is not None for v in growth_payload.values()):
+                        result["growth"] = growth_payload
+                    if result["growth"] or result["earnings"].get("financial_report"):
+                        result["source_chain"].append(f"growth:{fin_source}")
+
+        if financial_only:
+            result["status"] = "partial" if result["earnings"] or result["growth"] else "not_supported"
+            return result
 
         # Earnings forecast
         forecast_df, forecast_source, forecast_errors = self._call_df_candidates([

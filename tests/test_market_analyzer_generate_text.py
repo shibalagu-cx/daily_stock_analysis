@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Tests for Analyzer.generate_text() and the market_analyzer bypass fix.
 
+Scoring fixtures explicitly represent verified quotes; unverified guards have separate tests.
+
 Covers:
 - generate_text() returns the LLM response on success
 - generate_text() returns None and logs on ordinary failures
@@ -3243,7 +3245,7 @@ class TestMarketAnalyzerBypassFix:
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(
+                MarketIndex(quality_verification={"status": "verified"},
                     code="000001",
                     name="上证指数",
                     current=3300.0,
@@ -3265,7 +3267,7 @@ class TestMarketAnalyzerBypassFix:
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(
+                MarketIndex(quality_verification={"status": "verified"},
                     code="000001",
                     name="上证指数",
                     current=3300.0,
@@ -3308,7 +3310,7 @@ class TestMarketAnalyzerBypassFix:
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(
+                MarketIndex(quality_verification={"status": "verified"},
                     code="000001",
                     name="上证指数",
                     current=3300.0,
@@ -3332,7 +3334,7 @@ class TestMarketAnalyzerBypassFix:
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(
+                MarketIndex(quality_verification={"status": "verified"},
                     code="000001",
                     name="上证指数",
                     current=3300.0,
@@ -3428,7 +3430,7 @@ class TestMarketAnalyzerBypassFix:
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(
+                MarketIndex(quality_verification={"status": "verified"},
                     code="000001",
                     name="上证指数",
                     current=3300.0,
@@ -3929,7 +3931,7 @@ class TestMarketAnalyzerBypassFix:
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(
+                MarketIndex(quality_verification={"status": "verified"},
                     code="000001",
                     name="上证指数",
                     current=3300.0,
@@ -3974,7 +3976,7 @@ class TestMarketAnalyzerBypassFix:
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(
+                MarketIndex(quality_verification={"status": "verified"},
                     code="000001",
                     name="上证指数",
                     current=3300.0,
@@ -3982,6 +3984,8 @@ class TestMarketAnalyzerBypassFix:
                     change_pct=0.36,
                 )
             ],
+            statistics_verification={"status": "verified", "session_date": "2026-03-05", "quote_date": "2026-03-05",
+                                     "source": "sina", "backup_source": "tushare"},
             up_count=3200,
             down_count=1800,
             limit_up_count=88,
@@ -4015,7 +4019,7 @@ class TestMarketAnalyzerBypassFix:
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(
+                MarketIndex(quality_verification={"status": "verified"},
                     code="N225",
                     name="Nikkei 225",
                     current=39000.0,
@@ -4043,7 +4047,7 @@ class TestMarketAnalyzerBypassFix:
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(
+                MarketIndex(quality_verification={"status": "verified"},
                     code="SPX",
                     name="标普500",
                     current=5200.0,
@@ -4084,7 +4088,7 @@ class TestMarketAnalyzerBypassFix:
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(
+                MarketIndex(quality_verification={"status": "verified"},
                     code=index_code,
                     name=index_name,
                     current=30000.0,
@@ -4112,7 +4116,7 @@ class TestMarketAnalyzerBypassFix:
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(
+                MarketIndex(quality_verification={"status": "verified"},
                     code="000001",
                     name="上证指数",
                     current=3300.0,
@@ -4121,6 +4125,8 @@ class TestMarketAnalyzerBypassFix:
                     amount=145000000000.0,
                 )
             ],
+            statistics_verification={"status": "verified", "session_date": "2026-03-05", "quote_date": "2026-03-05",
+                                     "source": "sina", "backup_source": "tushare"},
             up_count=3200,
             down_count=1800,
             flat_count=100,
@@ -4160,7 +4166,7 @@ Sector text.
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(
+                MarketIndex(quality_verification={"status": "verified"},
                     code="000001",
                     name="上证指数",
                     current=3300.0,
@@ -4173,6 +4179,8 @@ Sector text.
                     amplitude=1.1,
                 )
             ],
+            statistics_verification={"status": "verified", "session_date": "2026-03-05", "quote_date": "2026-03-05",
+                                     "source": "sina", "backup_source": "tushare"},
             up_count=3200,
             down_count=1800,
             flat_count=100,
@@ -4267,7 +4275,7 @@ Sector text.
         ma.config.report_language = "en"
         overview = MarketOverview(
             date="2026-03-06",
-            indices=[MarketIndex(code=index_code, name=index_name, current=5000.0, change_pct=0.5)],
+            indices=[MarketIndex(quality_verification={"status": "verified"}, code=index_code, name=index_name, current=5000.0, change_pct=0.5)],
         )
         snapshot = ma.build_market_light_snapshot(overview)
         review = f"""## 2026-03-06 {report_title}
@@ -4308,7 +4316,7 @@ Index text.
         ma.config.report_language = "en"
         overview = MarketOverview(
             date="2026-03-06",
-            indices=[MarketIndex(code=index_code, name=index_name, current=5000.0, change_pct=0.5)],
+            indices=[MarketIndex(quality_verification={"status": "verified"}, code=index_code, name=index_name, current=5000.0, change_pct=0.5)],
         )
         snapshot = ma.build_market_light_snapshot(overview)
 
@@ -4328,7 +4336,7 @@ Index text.
         ma.config.report_language = "zh"
         overview = MarketOverview(
             date="2026-03-06",
-            indices=[MarketIndex(code="HSI", name="恒生指数", current=18200.0, change_pct=1.2)],
+            indices=[MarketIndex(quality_verification={"status": "verified"}, code="HSI", name="恒生指数", current=18200.0, change_pct=1.2)],
         )
         snapshot = ma.build_market_light_snapshot(overview)
 
@@ -4348,8 +4356,8 @@ Index text.
         overview = MarketOverview(
             date="2026-07-31",
             indices=[
-                MarketIndex(code="SPX", name="S&P 500", current=5000.0, change_pct=0.8),
-                MarketIndex(code="IXIC", name="Nasdaq", current=18000.0, change_pct=-0.2),
+                MarketIndex(quality_verification={"status": "verified"}, code="SPX", name="S&P 500", current=5000.0, change_pct=0.8),
+                MarketIndex(quality_verification={"status": "verified"}, code="IXIC", name="Nasdaq", current=18000.0, change_pct=-0.2),
             ],
         )
 
@@ -4395,7 +4403,7 @@ Index text.
             }
         ])
 
-        assert "#### 近三日市场线索" in result
+        assert "#### 检索窗口内市场线索" in result
         assert "| 序号 |" not in result
         assert "摘要/线索片段" not in result
         assert "关注点" not in result
@@ -4476,9 +4484,11 @@ Index text.
         overview = MarketOverview(
             date="2026-03-06",
             indices=[
-                MarketIndex(code="000001", name="上证指数", current=3200, change_pct=-1.8),
-                MarketIndex(code="399001", name="深证成指", current=9800, change_pct=-2.4),
+                MarketIndex(quality_verification={"status": "verified"}, code="000001", name="上证指数", current=3200, change_pct=-1.8),
+                MarketIndex(quality_verification={"status": "verified"}, code="399001", name="深证成指", current=9800, change_pct=-2.4),
             ],
+            statistics_verification={"status": "verified", "session_date": "2026-03-06", "quote_date": "2026-03-06",
+                                     "source": "sina", "backup_source": "tushare"},
             up_count=900,
             down_count=4100,
             limit_up_count=10,
@@ -4507,9 +4517,11 @@ Index text.
         overview = MarketOverview(
             date="2026-03-06",
             indices=[
-                MarketIndex(code="000001", name="SSE Composite", current=3200, change_pct=-1.8),
-                MarketIndex(code="399001", name="SZSE Component", current=9800, change_pct=-2.4),
+                MarketIndex(quality_verification={"status": "verified"}, code="000001", name="SSE Composite", current=3200, change_pct=-1.8),
+                MarketIndex(quality_verification={"status": "verified"}, code="399001", name="SZSE Component", current=9800, change_pct=-2.4),
             ],
+            statistics_verification={"status": "verified", "session_date": "2026-03-06", "quote_date": "2026-03-06",
+                                     "source": "sina", "backup_source": "tushare"},
             up_count=900,
             down_count=4100,
             limit_up_count=10,
@@ -4540,7 +4552,7 @@ Index text.
         ma.config.report_language = "en"
         overview = MarketOverview(
             date="2026-03-06",
-            indices=[MarketIndex(code="SPX", name="S&P 500", current=5000, change_pct=0.5)],
+            indices=[MarketIndex(quality_verification={"status": "verified"}, code="SPX", name="S&P 500", current=5000, change_pct=0.5)],
         )
 
         snapshot = ma.build_market_light_snapshot(overview)
@@ -4574,7 +4586,7 @@ Index text.
         overview = MarketOverview(
             date="2026-11-06",
             indices=[
-                MarketIndex(code=code, name=name, current=100.0, change_pct=change)
+                MarketIndex(quality_verification={"status": "verified"}, code=code, name=name, current=100.0, change_pct=change)
                 for code, name, change in zip(
                     ("SPX", "IXIC", "DJI", vix_code),
                     ("S&P 500", "Nasdaq", "Dow", "Volatility"),
@@ -4642,7 +4654,7 @@ Index text.
         ma.config.report_language = language
         overview = MarketOverview(
             date="2026-11-06",
-            indices=[MarketIndex(code=code, name=code, change_pct=value) for code, value in quotes],
+            indices=[MarketIndex(current=100, quality_verification={"status": "verified"}, code=code, name=code, change_pct=value) for code, value in quotes],
         )
 
         snapshot = ma.build_market_light_snapshot(overview)
@@ -4668,9 +4680,9 @@ Index text.
         overview = MarketOverview(
             date="2026-11-06",
             indices=[
-                MarketIndex(code="SPX", name="S&P 500", change_pct=0.0),
-                MarketIndex(code="IXIC", name="Nasdaq", change_pct=None),
-                MarketIndex(code="VIX", name="VIX", change_pct=20.0),
+                MarketIndex(current=100, quality_verification={"status": "verified"}, code="SPX", name="S&P 500", change_pct=0.0),
+                MarketIndex(current=100, quality_verification={"status": "verified"}, code="IXIC", name="Nasdaq", change_pct=None),
+                MarketIndex(current=100, quality_verification={"status": "verified"}, code="VIX", name="VIX", change_pct=20.0),
             ],
         )
 
@@ -4678,7 +4690,8 @@ Index text.
 
         assert snapshot["dimensions"]["index"] == {"score": 50, "available": True}
         assert snapshot["data_quality"] == "partial"
-        assert snapshot["reasons"] == ["主要指数平均涨跌幅 +0.00%"]
+        assert snapshot["score"] == 50
+        assert "行情验证未完成" in snapshot["reasons"][0]
 
     def test_market_light_score_drop_does_not_trigger_on_vix_change_alone(self):
         from src.core.market_profile import US_PROFILE
@@ -4692,8 +4705,8 @@ Index text.
             ma.build_market_light_snapshot(MarketOverview(
                 date=date,
                 indices=[
-                    MarketIndex(code="SPX", name="S&P 500", change_pct=-0.5),
-                    MarketIndex(code="VIX", name="VIX", change_pct=vix_change),
+                    MarketIndex(current=100, quality_verification={"status": "verified"}, code="SPX", name="S&P 500", change_pct=-0.5),
+                    MarketIndex(current=100, quality_verification={"status": "verified"}, code="VIX", name="VIX", change_pct=vix_change),
                 ],
             ))
             for date, vix_change in [("2026-11-05", 20.0), ("2026-11-06", -20.0)]
@@ -4730,13 +4743,16 @@ Index text.
         overview = MarketOverview(
             date="2026-11-06",
             indices=[
-                MarketIndex(code=code, name=code, change_pct=change)
+                MarketIndex(current=100, quality_verification={"status": "verified"}, code=code, name=code, change_pct=change)
                 for code, change in zip(codes, (1.0, -0.5))
             ],
+            statistics_verification={"status": "verified", "session_date": "2026-11-06", "quote_date": "2026-11-06",
+                                     "source": "sina", "backup_source": "tushare"},
             up_count=600 if region == "cn" else 0,
             down_count=400 if region == "cn" else 0,
             limit_up_count=30 if region == "cn" else 0,
             limit_down_count=10 if region == "cn" else 0,
+            total_amount=10000 if region == "cn" else None,
         )
 
         snapshot = ma.build_market_light_snapshot(overview)
@@ -4766,7 +4782,7 @@ Index text.
         ma.profile = getattr(market_profile, profile_name)
         overview = MarketOverview(
             date="2026-03-06",
-            indices=[MarketIndex(code=index_code, name=index_name, current=30000, change_pct=0.5)],
+            indices=[MarketIndex(quality_verification={"status": "verified"}, code=index_code, name=index_name, current=30000, change_pct=0.5)],
         )
 
         snapshot = ma.build_market_light_snapshot(overview)
@@ -4790,8 +4806,10 @@ Index text.
             MarketOverview(
                 date="2026-03-18",
                 indices=[
-                    MarketIndex(code="SPX", name="S&P 500", current=5200.0, change_pct=0.6),
+                    MarketIndex(quality_verification={"status": "verified"}, code="SPX", name="S&P 500", current=5200.0, change_pct=0.6),
                 ],
+                statistics_verification={"status": "verified", "session_date": "2026-03-18", "quote_date": "2026-03-18",
+                                         "source": "sina", "backup_source": "tushare"},
                 up_count=1000,
                 down_count=400,
                 limit_up_count=10,
@@ -4817,7 +4835,7 @@ Index text.
             MarketOverview(
                 date="2026-08-01",
                 indices=[
-                    MarketIndex(code="000001", name="上证指数", current=3500, change_pct=0.8),
+                    MarketIndex(quality_verification={"status": "verified"}, code="000001", name="上证指数", current=3500, change_pct=0.8),
                 ],
             ),
             [],
@@ -4834,8 +4852,10 @@ Index text.
             MarketOverview(
                 date="2026-03-18",
                 indices=[
-                    MarketIndex(code="000001", name="上证指数", current=3200.0, change_pct=0.6),
+                    MarketIndex(quality_verification={"status": "verified"}, code="000001", name="上证指数", current=3200.0, change_pct=0.6),
                 ],
+                statistics_verification={"status": "verified", "session_date": "2026-03-18", "quote_date": "2026-03-18",
+                                         "source": "sina", "backup_source": "tushare"},
                 up_count=0,
                 down_count=0,
                 flat_count=0,
@@ -4859,8 +4879,10 @@ Index text.
             MarketOverview(
                 date="2026-03-18",
                 indices=[
-                    MarketIndex(code="000001", name="上证指数", current=3200.0, change_pct=0.6),
+                    MarketIndex(quality_verification={"status": "verified"}, code="000001", name="上证指数", current=3200.0, change_pct=0.6),
                 ],
+                statistics_verification={"status": "verified", "session_date": "2026-03-18", "quote_date": "2026-03-18",
+                                         "source": "sina", "backup_source": "tushare"},
                 up_count=1200,
                 down_count=900,
                 flat_count=60,
@@ -4886,7 +4908,7 @@ Index text.
         overview = MarketOverview(
             date="2026-03-18",
             indices=[
-                MarketIndex(code="000001", name="上证指数", current=3200.0, change_pct=0.6),
+                MarketIndex(quality_verification={"status": "verified"}, code="000001", name="上证指数", current=3200.0, change_pct=0.6),
             ],
             top_sectors=[{"name": "半导体", "change_pct": 2.35}],
             bottom_sectors=[{"name": "煤炭", "change_pct": -1.1}],
@@ -4923,7 +4945,7 @@ Index text.
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(
+                MarketIndex(quality_verification={"status": "verified"},
                     code="SPX",
                     name="S&P 500",
                     current=5200.0,
@@ -4948,9 +4970,9 @@ Index text.
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(code="000001", name="上证指数", current=3200.0, change_pct=0.68),
-                MarketIndex(code="399001", name="深证成指", current=9800.0, change_pct=-0.42),
-                MarketIndex(code="399006", name="创业板指", current=2100.0, change_pct=0.0),
+                MarketIndex(quality_verification={"status": "verified"}, code="000001", name="上证指数", current=3200.0, change_pct=0.68),
+                MarketIndex(quality_verification={"status": "verified"}, code="399001", name="深证成指", current=9800.0, change_pct=-0.42),
+                MarketIndex(quality_verification={"status": "verified"}, code="399006", name="创业板指", current=2100.0, change_pct=0.0),
             ],
         )
 
@@ -4967,8 +4989,8 @@ Index text.
         overview = MarketOverview(
             date="2026-03-05",
             indices=[
-                MarketIndex(code="000001", name="上证指数", current=3200.0, change_pct=0.68),
-                MarketIndex(code="399001", name="深证成指", current=9800.0, change_pct=-0.42),
+                MarketIndex(quality_verification={"status": "verified"}, code="000001", name="上证指数", current=3200.0, change_pct=0.68),
+                MarketIndex(quality_verification={"status": "verified"}, code="399001", name="深证成指", current=9800.0, change_pct=-0.42),
             ],
         )
 

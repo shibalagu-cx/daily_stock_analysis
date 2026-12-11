@@ -843,7 +843,7 @@ class TestReconnectBudgetSelfHealing:
         # Watchdog: without the fix the supervision loop hangs forever in the
         # dead-idle run_forever (exactly the reviewer-reported defect); the
         # join timeout turns that into a deterministic RED failure.
-        threads_before = threading.active_count()
+        threads_before = set(threading.enumerate())
         with mock.patch.object(client, "_create_sdk_client",
                                side_effect=_make_stub), \
                 mock.patch.object(client._stop_event, "wait",
@@ -868,8 +868,9 @@ class TestReconnectBudgetSelfHealing:
         assert _StubSdkClient.instances[1].connect_count == 1
         # Old clients were disconnected during teardown.
         assert all(inst.disconnect_count == 1 for inst in _StubSdkClient.instances)
-        # No thread leak: both cycles ran inside the single supervision thread.
-        assert threading.active_count() == threads_before
+        # No newly created thread may survive. Unrelated pre-existing threads
+        # may finish during the test; equal global counts would miss real leaks.
+        assert set(threading.enumerate()) <= threads_before
         assert client._cycle_attempts >= 1
 
     def test_auth_success_clears_cycle_failure_state(self):
@@ -918,7 +919,7 @@ class TestReconnectBudgetSelfHealing:
             wait_calls.append(delay)
             return len(wait_calls) > 1  # 第 1 次等待后重建；第 2 次后退出
 
-        threads_before = threading.active_count()
+        threads_before = set(threading.enumerate())
         with mock.patch.object(client, "_create_sdk_client",
                                side_effect=_make_stub), \
                 mock.patch.object(client._stop_event, "wait", side_effect=_wait):
@@ -937,7 +938,7 @@ class TestReconnectBudgetSelfHealing:
         assert len(_StubSdkClient.instances) == 2
         # wait 收到有限封顶值而非 None/溢出
         assert wait_calls[0] == client._CYCLE_RETRY_MAX_DELAY_SECONDS
-        assert threading.active_count() == threads_before
+        assert set(threading.enumerate()) <= threads_before
 
 
 # ---------------------------------------------------------------------------

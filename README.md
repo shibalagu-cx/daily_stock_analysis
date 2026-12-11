@@ -27,6 +27,8 @@
 
 简体中文 | [English](docs/README_EN.md) | [繁體中文](docs/README_CHT.md)
 
+本分支支持[交易推送模式](docs/analysis-quality.md#自选股交易卡与每日荐股)：自选股买卖条件、止损止盈；每日最多 5 只沪深主板/创业板候选，10 元以内优先；新闻内部分析，大盘仅推摘要。
+
 </div>
 
 > [!TIP]
@@ -115,6 +117,8 @@
 | `EMAIL_SENDER` + `EMAIL_PASSWORD` | 邮件推送 |
 
 更多渠道、签名校验、分组邮件、Markdown 转图片等配置见 [通知渠道详细配置](docs/full-guide.md#通知渠道详细配置)。
+
+盘前盘后新闻策略、基本面超时与企业微信完整报告的 Variables 配置见 [数据质量与通知配置](docs/analysis-quality.md)。
 
 **自选股配置（必填）**
 

@@ -165,7 +165,7 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
     @patch.dict(sys.modules, {"tushare": MagicMock()})
     def test_legacy_realtime_quote_keeps_sz_hint_as_stock_symbol(self) -> None:
         fetcher = self._make_fetcher()
-        fetcher._api.quotation.side_effect = Exception("quota")
+        fetcher._api.rt_k.side_effect = Exception("quota")
 
         tushare_module = sys.modules["tushare"]
         tushare_module.get_realtime_quotes.return_value = pd.DataFrame(
@@ -193,7 +193,7 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
     @patch.dict(sys.modules, {"tushare": MagicMock()})
     def test_legacy_realtime_quote_handles_missing_volume_without_crashing(self) -> None:
         fetcher = self._make_fetcher()
-        fetcher._api.quotation.side_effect = Exception("quota")
+        fetcher._api.rt_k.side_effect = Exception("quota")
 
         tushare_module = sys.modules["tushare"]
         tushare_module.get_realtime_quotes.return_value = pd.DataFrame(
@@ -270,7 +270,10 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
         self.assertEqual(len(indices), 1)
         self.assertEqual(indices[0]["code"], "000001")
         self.assertEqual(indices[0]["current"], 3336.5)
-        self.assertEqual(indices[0]["amount"], 0.0)
+        self.assertIsNone(indices[0]["amount"])
+        self.assertEqual(indices[0]["quote_date"], "2026-09-30")
+        self.assertEqual(indices[0]["snapshot_kind"], "daily_close")
+        self.assertAlmostEqual(indices[0]["amplitude"], (3350 - 3190) / 3100 * 100)
 
     def test_get_market_stats_handles_empty_daily_missing_basic_and_nan_names(self) -> None:
         fetcher = self._make_fetcher()
@@ -454,7 +457,7 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
     def test_legacy_realtime_quote_returns_none_when_pre_close_missing(self) -> None:
         """OR-COR-47bae37a / OR-COR-d82ff870: do not fabricate 0% change when pre_close is missing."""
         fetcher = self._make_fetcher()
-        fetcher._api.quotation.side_effect = Exception("quota")
+        fetcher._api.rt_k.side_effect = Exception("quota")
 
         tushare_module = sys.modules["tushare"]
         tushare_module.get_realtime_quotes.return_value = pd.DataFrame(
