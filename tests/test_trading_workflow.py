@@ -28,6 +28,37 @@ def offline(monkeypatch):
     monkeypatch.setattr("urllib.request.urlopen", reject)
 
 
+@pytest.mark.parametrize("key,attribute", [
+    ("TRADING_MODE", "trading_mode"),
+    ("DAILY_RECOMMENDATION_COUNT", "daily_recommendation_count"),
+    ("DAILY_RECOMMENDATION_PREFERRED_PRICE", "daily_recommendation_preferred_price"),
+])
+def test_trading_preferences_are_exposed_with_consistent_runtime_and_api_defaults(key, attribute):
+    from src.core.config_registry import build_schema_response
+    from src.services.system_config_service import SystemConfigService
+    schema = build_schema_response()
+    field = next(f for category in schema["categories"] for f in category["fields"] if f["key"] == key)
+    assert str(getattr(Config(), attribute)).lower().removesuffix(".0") == field["default_value"]
+    assert not field["is_sensitive"] and field["is_editable"]
+    assert not SystemConfigService._validate_value(key, field["default_value"], field)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("TRADING_MODE", "maybe"),
+    ("DAILY_RECOMMENDATION_COUNT", "0"),
+    ("DAILY_RECOMMENDATION_COUNT", "6"),
+    ("DAILY_RECOMMENDATION_COUNT", "2.5"),
+    ("DAILY_RECOMMENDATION_PREFERRED_PRICE", "0"),
+    ("DAILY_RECOMMENDATION_PREFERRED_PRICE", "-1"),
+    ("DAILY_RECOMMENDATION_PREFERRED_PRICE", "cheap"),
+])
+def test_config_api_rejects_invalid_trading_preferences(key, value):
+    from src.core.config_registry import get_field_definition
+    from src.services.system_config_service import SystemConfigService
+    issues = SystemConfigService._validate_value(key, value, get_field_definition(key))
+    assert any(issue["severity"] == "error" and issue["key"] == key for issue in issues)
+
+
 def row(code="600001", **kwargs):
     return {"code": code, "name": "离线样本", "price": 8., "amount": 3e8,
             "total_mv": 1e10, "pe_ratio": 15., "pb_ratio": 1.5,
