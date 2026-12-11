@@ -1267,6 +1267,11 @@ class Config:
 
     # 仅分析结果摘要：true 时只推送汇总，不含个股详情（Issue #262）
     report_summary_only: bool = False
+    # Daily trading workflow: concise plans plus bounded candidate discovery.
+    trading_mode: bool = False
+    analysis_trigger_mode: str = "manual"
+    daily_recommendation_count: int = 5
+    daily_recommendation_preferred_price: float = 10.0
     report_show_llm_model: bool = True
 
     # Report Engine P0: Jinja2 renderer and integrity checks
@@ -2278,6 +2283,10 @@ class Config:
             report_type=cls._parse_report_type(os.getenv('REPORT_TYPE', 'simple')),
             report_language=cls._parse_report_language(report_language_raw),
             report_summary_only=os.getenv('REPORT_SUMMARY_ONLY', 'false').lower() == 'true',
+            trading_mode=parse_env_bool(os.getenv('TRADING_MODE'), default=False),
+            analysis_trigger_mode=os.getenv('ANALYSIS_TRIGGER_MODE', 'manual').strip(),
+            daily_recommendation_count=parse_env_int(os.getenv('DAILY_RECOMMENDATION_COUNT'), 5, field_name='DAILY_RECOMMENDATION_COUNT', minimum=1, maximum=5),
+            daily_recommendation_preferred_price=parse_env_float(os.getenv('DAILY_RECOMMENDATION_PREFERRED_PRICE'), 10.0, field_name='DAILY_RECOMMENDATION_PREFERRED_PRICE', minimum=0.01),
             report_show_llm_model=report_show_llm_model,
             report_templates_dir=os.getenv('REPORT_TEMPLATES_DIR', 'templates'),
             report_renderer_enabled=os.getenv('REPORT_RENDERER_ENABLED', 'false').lower() == 'true',

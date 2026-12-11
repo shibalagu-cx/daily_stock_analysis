@@ -1,0 +1,353 @@
+"""Offline acceptance of the user's 1-2 week watchlist and daily-pick workflow."""
+import copy
+import json
+import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pandas as pd
+import pytest
+
+from tests.litellm_stub import ensure_litellm_stub
+ensure_litellm_stub()
+
+from src.analyzer import AnalysisResult, validate_sniper_price_sanity
+from src.config import Config
+from src.notification import NotificationService
+from src.notification_sender.wechat_sender import WechatSender
+from src.services.daily_recommendations import augment_trading_batch, eligible_universe, prepare_daily_selection, rank_daily_candidates
+from src.services.trading_report import compact_market_report, recommendation_grade, render_trading_report
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    def reject(*args, **kwargs):
+        raise AssertionError("Live HTTP is prohibited in trading workflow acceptance")
+    monkeypatch.setattr("requests.sessions.Session.request", reject)
+    monkeypatch.setattr("urllib.request.urlopen", reject)
+
+
+def row(code="600001", **kwargs):
+    return {"code": code, "name": "离线样本", "price": 8., "amount": 3e8,
+            "total_mv": 1e10, "pe_ratio": 15., "pb_ratio": 1.5,
+            "change_pct": 1.0, "volume_ratio": 1.5, "turnover_rate": 3., **kwargs}
+
+
+def result(code="600001", **kwargs):
+    dashboard = {"quote_validation": {"status": "verified", "quote_date": "2026-12-10",
+        "provider_timestamp": "2026-12-10T15:00:00+08:00"},
+        "core_conclusion": {"one_sentence": "等待回踩确认后评估入场。", "position_advice": {
+            "no_position": "回踩企稳后再评估。", "has_position": "失守支撑则退出。"}},
+        "intelligence": {"earnings_outlook": "内部财务细节", "risk_alerts": ["内部新闻标题"], "sentiment_summary": "内部新闻情绪"},
+        "news_sources": [{"url": "https://example.com/internal-news", "title": "不应推送的新闻标题"}],
+        "data_perspective": {"trend_status": {"ma_alignment": "MA5>MA10>MA20", "is_bullish": True},
+            "volume_analysis": {"volume_status": "完整交易日量价配合，等待触发确认。"}},
+        "battle_plan": {"sniper_points": {"ideal_buy": "8元企稳", "stop_loss": "7.6元跌破退出", "take_profit": "8.8元观察"},
+                        "position_strategy": {"risk_control": "收盘失守7.6元则计划失效。"}}}
+    return AnalysisResult(code=code, name="离线样本" + code[-1], sentiment_score=75, trend_prediction="看多",
+                          operation_advice="买入", action="buy", decision_type="buy", dashboard=dashboard, **kwargs)
+
+
+@pytest.mark.parametrize("code,allowed", [("600001", True), ("601001", True), ("603001", True),
+    ("605001", True), ("000001", True), ("001001", True), ("002001", True), ("003001", True),
+    ("300001", True), ("301001", True), ("688001", False), ("689001", False), ("920001", False),
+    ("830001", False), ("900001", False), ("200001", False)])
+def test_user_universe_includes_chinext_but_not_star_beijing_or_b_shares(code, allowed):
+    assert (len(eligible_universe(pd.DataFrame([row(code)]))) == 1) == allowed
+
+
+@pytest.mark.parametrize("mutation", [{"name": "*ST样本"}, {"name": "样本退"}, {"name": "st样本"},
+    {"amount": 0}, {"amount": None}, {"price": None}, {"price": float("inf")},
+    {"is_suspended": True}, {"delisting_risk": True}, {"trade_status": "suspended"}])
+def test_risky_suspended_and_missing_rows_are_excluded(mutation):
+    assert eligible_universe(pd.DataFrame([row(**mutation)])).empty
+
+
+def test_low_prices_are_preferred_after_quality_filters_and_never_more_than_five():
+    snapshot = pd.DataFrame([row(f"60000{i}", price=8+i) for i in range(8)] + [row("688001", price=5)])
+    selected = rank_daily_candidates(snapshot, count=12)
+    assert len(selected) == 5 and list(selected)[:3] == ["600000", "600001", "600002"]
+    assert "688001" not in selected
+    assert all(value["reasons"] for value in selected.values())
+    assert any(value["above_preferred_price"] for value in selected.values())
+
+
+def test_stale_pool_and_source_failures_never_turn_into_recommendations():
+    snapshot = pd.DataFrame([row()])
+    snapshot.attrs["stale"] = True
+    with pytest.raises(ValueError, match="stale"):
+        rank_daily_candidates(snapshot)
+    config = Config(stock_list=["603077"], trading_mode=True)
+    loader = Mock(side_effect=RuntimeError("offline source failure"))
+    selected = prepare_daily_selection(config, config.stock_list, snapshot_loader=loader)
+    assert selected["unavailable"] and selected["candidates"] == {}
+    assert config.stock_list == ["603077"]
+
+
+@pytest.mark.parametrize("renderer", [False, True])
+@pytest.mark.parametrize("method", ["generate_wechat_dashboard", "generate_single_stock_report", "generate_dashboard_report", "generate_brief_report", "generate_aggregate_report"])
+def test_all_public_report_paths_keep_trade_plans_and_hide_news_without_mutating_raw_data(renderer, method):
+    sample = result()
+    original = copy.deepcopy(sample.dashboard)
+    config = Config(stock_list=[], trading_mode=True, report_renderer_enabled=renderer)
+    with patch("src.notification.get_config", return_value=config):
+        service = NotificationService()
+        if method == "generate_single_stock_report":
+            text = getattr(service, method)(sample)
+        elif method == "generate_aggregate_report":
+            text = service.generate_aggregate_report([sample], "full")
+        else:
+            text = getattr(service, method)([sample])
+    assert "7.6元" in text and "8.8元" in text and "1—2周" in text
+    assert "internal-news" not in text and "内部财务细节" not in text and "新闻标题" not in text
+    assert "API" not in text and "检索来源" not in text
+    assert sample.dashboard == original
+
+
+def test_recommendation_card_has_grade_reasons_and_no_duplicate_watchlist_analysis():
+    sample = result()
+    selection = {"watch_codes": [sample.code], "requested": 5, "candidates": {sample.code: {
+        "reasons": ["多因子得分较高。", "流动性满足要求。"], "above_preferred_price": False}}}
+    text = render_trading_report([sample], selection=selection)
+    assert "通过复核 1/5" in text and "入选依据" in text and "推荐等级" in text
+    assert text.count("### ⚪") == 1 and "同时入选" in text
+    assert "多因子得分较高" in text and "流动性满足要求" in text
+
+
+@pytest.mark.parametrize("failure", ["unverified", "inverted", "bearish", "sell"])
+def test_invalid_candidates_are_withheld_and_do_not_get_high_recommendation_grades(failure):
+    sample = result()
+    if failure == "unverified":
+        sample.dashboard["quote_validation"]["status"] = "unverified"
+    elif failure == "inverted":
+        sample.dashboard["battle_plan"]["sniper_points"]["stop_loss"] = "8.1元"
+        validate_sniper_price_sanity(sample, emit_log=False)
+    elif failure == "bearish":
+        sample.dashboard["data_perspective"]["trend_status"]["is_bullish"] = False
+    else:
+        sample.action = "sell"
+    assert recommendation_grade(sample)[0] == "C"
+    selection = {"watch_codes": [], "requested": 5, "candidates": {sample.code: {"reasons": ["初筛理由"]}}}
+    text = render_trading_report([sample], selection=selection)
+    assert "通过复核 0/5" in text and "### ⚪" not in text
+
+
+def test_decimal_equal_reward_risk_is_not_a_below_one_warning():
+    sample = result()
+    sample.dashboard["battle_plan"]["sniper_points"] = {"ideal_buy": "1.86元", "stop_loss": "1.84元", "take_profit": "1.88元"}
+    assert "reward_risk_below_1" not in validate_sniper_price_sanity(sample, emit_log=False)
+
+
+def test_multiple_trade_cards_still_have_hard_stock_delivery_boundaries():
+    samples = [result("60000" + str(i)) for i in range(5)]
+    text = render_trading_report(samples)
+    sender = WechatSender(Config(stock_list=[], wechat_webhook_url="https://example.com/test-only"))
+    with patch.object(sender, "_send_wechat_message", return_value=True) as send, patch("src.notification_sender.wechat_sender.time.sleep"):
+        assert sender.send_to_wechat(text)
+    pages = [call.args[0] for call in send.call_args_list]
+    assert len(pages) == 5
+    assert all(page.endswith("📄 1/1") for page in pages)
+    assert all(sum(item.code in page for item in samples) == 1 for page in pages)
+    assert all(len(page.encode()) <= 4000 for page in pages)
+
+
+def test_overlapping_recommendation_summary_does_not_put_other_stock_codes_on_a_watchlist_page():
+    samples = [result("60000" + str(i)) for i in range(3)]
+    selection = {"watch_codes": [samples[0].code, samples[1].code], "requested": 5,
+                 "candidates": {samples[0].code: {"reasons": ["理由"]}, samples[2].code: {"reasons": ["理由"]}}}
+    text = render_trading_report(samples, selection=selection)
+    sender = WechatSender(Config(stock_list=[], wechat_webhook_url="https://example.com/test-only"))
+    with patch.object(sender, "_send_wechat_message", return_value=True) as send, patch("src.notification_sender.wechat_sender.time.sleep"):
+        assert sender.send_to_wechat(text)
+    assert all(sum(item.code in call.args[0] for item in samples) == 1 for call in send.call_args_list)
+
+
+def test_market_image_payload_cannot_restore_the_full_market_bulletin():
+    config = Config(stock_list=[], trading_mode=True)
+    with patch("src.notification.get_config", return_value=config):
+        service = NotificationService()
+    raw = "# 大盘复盘\n一、盘面总览\n指数分化。\n二、指数结构\n新闻列表与完整表格"
+    with patch.object(service, "send_with_results", return_value=SimpleNamespace(success=True)) as send:
+        assert service.send(raw, route_type="report", structured_payload={"full": "internal evidence"})
+    assert send.call_args.kwargs["structured_payload"] is None and "新闻列表" not in send.call_args.args[0]
+
+
+def test_incomplete_model_report_never_publishes_a_high_grade_or_trade_plan():
+    sample = result()
+    sample.dashboard["report_integrity"] = {"status": "partial", "missing_fields": ["dashboard.phase_decision"]}
+    assert recommendation_grade(sample)[0] == "C"
+    text = render_trading_report([sample])
+    assert "报告关键字段缺失" in text and "8.8元" not in text and "7.6元" not in text
+
+
+def test_financially_complete_bullish_candidate_can_earn_a_readiness_grade_without_probability_claims():
+    sample = result()
+    sample.fundamental_context = {"earnings": {"data": {"financial_report": {
+        "report_date": "2026-09-30", "period_basis": "year_to_date", "revenue": 1e9,
+        "net_profit_parent": 1e8, "net_profit_deducted": 8e7, "operating_cash_flow": 1.2e8}}}}
+    assert recommendation_grade(sample)[0] == "A"
+    text = render_trading_report([sample], selection={"watch_codes": [], "requested": 5,
+        "candidates": {sample.code: {"reasons": ["可复现的初筛依据。"]}}})
+    assert "推荐等级：A" in text and "经营现金流1.20亿元" in text and "等级不是收益概率" in text
+
+
+def test_price_preference_is_disclosed_using_the_verified_price_after_screening():
+    sample = result(current_price=10.2)
+    text = render_trading_report([sample], selection={"watch_codes": [], "requested": 5,
+        "candidates": {sample.code: {"snapshot_price": 9.9, "above_preferred_price": False,
+            "preferred_max_price": 10., "reasons": ["初筛时低于优先价格。"]}}})
+    assert "价格高于10元优先区间" in text
+
+
+def test_direct_diagnostic_dispatch_uses_the_same_short_market_content():
+    with patch("src.notification.get_config", return_value=Config(stock_list=[], trading_mode=True)):
+        service = NotificationService()
+    raw = "# 大盘复盘\n一、盘面总览\n指数分化。\n二、指数结构\n内部详细表格"
+    with patch.object(service, "send_to_context", return_value=True) as send, patch.object(service, "should_broadcast_static_channels", return_value=False):
+        assert service.send_with_results(raw, route_type="report").success
+    assert "内部详细表格" not in send.call_args.args[0]
+
+
+def test_full_entrypoint_expands_only_the_current_batch_and_wires_recommendation_metadata():
+    import main
+    config = Config(stock_list=["600001"], trading_mode=True, market_review_enabled=False,
+                    trading_day_check_enabled=False, backtest_enabled=False)
+    args = SimpleNamespace(portfolio=None, single_notify=False, no_context_snapshot=True,
+                           no_market_review=True, workers=1, dry_run=False, no_notify=True, schedule=False)
+    pipeline = Mock()
+    pipeline.run.return_value = [result(), result("300001")]
+    pipeline._last_local_report_path = "reports/offline.md"
+    selection = {"watch_codes": ["600001"], "requested": 5, "candidates": {"300001": {"reasons": ["离线依据"]}}}
+    with patch.object(main, "_refresh_stock_index_cache_for_analysis"), \
+            patch.object(main, "_compute_trading_day_filter", return_value=(["600001"], "cn", False)), \
+            patch("src.services.daily_recommendations.prepare_daily_selection", return_value=selection), \
+            patch("src.core.pipeline.StockAnalysisPipeline", return_value=pipeline), \
+            patch("src.feishu_doc.FeishuDocManager") as feishu, patch.object(main, "_run_auto_backtest"):
+        feishu.return_value.is_configured.return_value = False
+        assert main.run_full_analysis(config, args, refresh_watchlist=False)
+    assert pipeline.run.call_args.kwargs["stock_codes"] == ["600001", "300001"]
+    assert pipeline._trading_selection == selection and config.stock_list == ["600001"]
+
+
+def test_trading_horizon_reaches_the_actual_model_prompt_while_news_stays_internal():
+    from src.analyzer import GeminiAnalyzer
+    analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+    analyzer._config_override = Config(stock_list=[])
+    context = {"code": "600001", "date": "2026-12-10", "today": {"close": 8},
+               "trading_objective": {"holding_period": "5-10 trading sessions, approximately 1-2 weeks"}}
+    prompt = analyzer._format_prompt(context, "离线样本", news_context="内部新闻线索，仅供研判。")
+    assert "1-2 weeks" in prompt and "内部新闻线索" in prompt and "decision_type" in prompt
+
+
+def test_entry_ranges_use_the_high_entry_edge_for_risk_reward():
+    sample = result()
+    sample.dashboard["battle_plan"]["sniper_points"]["ideal_buy"] = "回踩8.00—8.20元区间后确认"
+    text = render_trading_report([sample])
+    assert "保守计划盈亏比：1.00" in text
+
+
+def test_registered_index_and_same_digits_stock_are_not_deduplicated_together():
+    config = Config(stock_list=["sh000001"], trading_mode=True)
+    selection = {"watch_codes": ["sh000001"], "requested": 5, "candidates": {"000001": {}}}
+    with patch("src.services.daily_recommendations.prepare_daily_selection", return_value=selection):
+        codes, _, _ = augment_trading_batch(config, config.stock_list)
+    assert codes == ["sh000001", "000001"]
+
+
+def test_actual_github_main_entry_does_not_mistake_preparsed_watchlist_for_explicit_symbols():
+    import main
+    with patch.object(sys, "argv", ["main.py"]):
+        args = main.parse_arguments()
+    args.no_notify = True
+    args.no_market_review = True
+    config = Config(stock_list=["600001"], trading_mode=True, market_review_enabled=False,
+                    trading_day_check_enabled=False, backtest_enabled=False, run_immediately=True)
+    pipeline = Mock()
+    pipeline.run.return_value = [result(), result("300001")]
+    pipeline._last_local_report_path = "reports/offline.md"
+    selection = {"watch_codes": ["600001"], "requested": 5, "candidates": {"300001": {"reasons": ["离线依据"]}}}
+    def run(cfg, parsed_args, codes, targets=None):
+        return main.run_full_analysis(cfg, parsed_args, codes, analysis_targets=targets, refresh_watchlist=False)
+    with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+            patch.object(main, "parse_arguments", return_value=args), patch.object(main, "get_config", return_value=config), \
+            patch.object(main, "_setup_runtime_logging"), patch.object(main, "_startup_config_warnings", return_value=[]), \
+            patch.object(main, "_refresh_stock_index_cache_for_analysis"), \
+            patch.object(main, "_compute_trading_day_filter", return_value=(["600001"], "cn", False)), \
+            patch.object(main, "_run_analysis_with_runtime_scheduler_lock", side_effect=run), \
+            patch("src.services.daily_recommendations.prepare_daily_selection", return_value=selection) as discover, \
+            patch("src.core.pipeline.StockAnalysisPipeline", return_value=pipeline), \
+            patch("src.feishu_doc.FeishuDocManager") as feishu, patch.object(main, "_run_auto_backtest"):
+        feishu.return_value.is_configured.return_value = False
+        assert main.main() == 0
+    assert discover.called and pipeline.run.call_args.kwargs["stock_codes"] == ["600001", "300001"]
+    assert config.stock_list == ["600001"]
+
+
+@pytest.mark.parametrize("unverified", [False, True])
+def test_market_push_is_short_but_saved_context_stays_intact(unverified):
+    header = "2026-12-10 大盘复盘" + (" · 数据未验证" if unverified else "")
+    raw = header + "\n一、盘面总览\n指数分化，等待量价确认。\n二、指数结构\n" + "详细内容。" * 600
+    text = compact_market_report(raw)
+    assert len(text) < 260 and "详细内容" not in text and len(raw) > 3000
+    if unverified:
+        assert "不完整" in text and "仓位" in text
+
+
+def test_market_shortener_does_not_swallow_an_aggregate_stock_report():
+    raw = "# 大盘\n一、盘面总览\n内容。\n" + render_trading_report([result()])
+    assert compact_market_report(raw) == raw
+
+
+@pytest.mark.parametrize("mode,expected", [("pre_market", True), ("pre_market_monday", True), ("post_market", False), ("manual", True), ("unknown_cron", False)])
+def test_cron_identity_controls_the_single_daily_candidate_batch(mode, expected):
+    config = Config(stock_list=["600001"], trading_mode=True, analysis_trigger_mode=mode)
+    selection = {"watch_codes": config.stock_list[:], "requested": 5, "candidates": {"600001": {}, "300001": {}}}
+    from src.services.stock_list_parser import parse_analysis_target
+    targets = [parse_analysis_target("600001")]
+    with patch("src.services.daily_recommendations.prepare_daily_selection", return_value=selection) as discover:
+        codes, actual_targets, info = augment_trading_batch(config, config.stock_list, targets)
+    assert discover.called == expected
+    assert codes == (["600001", "300001"] if expected else ["600001"])
+    assert len(codes) == len(actual_targets) and config.stock_list == ["600001"]
+    assert (info is not None) == expected
+
+
+@pytest.mark.parametrize("override", [{"use_watchlist": False}, {"dry_run": True}, {"portfolio": True}])
+def test_explicit_stock_requests_dry_runs_and_account_positions_do_not_expand_the_universe(override):
+    config = Config(stock_list=["600001"], trading_mode=True)
+    with patch("src.services.daily_recommendations.prepare_daily_selection") as discover:
+        codes, _, info = augment_trading_batch(config, config.stock_list, **override)
+    assert not discover.called and codes == config.stock_list and info is None
+
+
+@pytest.mark.parametrize("remaining,allowed", [(None, True), (120, True), (60, True), (37, False), (0, False)])
+def test_completion_retry_respects_remaining_stock_budget(remaining, allowed):
+    from src.analyzer import _integrity_retry_has_budget
+    token = None if remaining is None else SimpleNamespace(remaining_seconds=lambda: remaining)
+    with patch("src.analyzer.get_current_stock_cancellation", return_value=token):
+        assert _integrity_retry_has_budget() == allowed
+
+
+def test_observed_flat_model_output_is_recovered_without_inventing_trade_points_or_score():
+    from src.analyzer import GeminiAnalyzer
+    analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+    analyzer._config_override = Config(stock_list=[])
+    original = {"stock_code": "600001", "decision_type": "hold", "core_conclusion": "等待支撑确认。",
+                "technical_analysis": {"current_price": 8, "summary": "趋势待确认。"}}
+    raw = json.dumps(original, ensure_ascii=False)
+    analyzer._validate_json_response(raw)
+    parsed = analyzer._parse_response(raw, "600001", "离线样本")
+    assert parsed.dashboard["core_conclusion"]["one_sentence"] == original["core_conclusion"]
+    assert parsed.dashboard["flat_output_original"] == original
+    assert parsed.get_sniper_points() == {} and parsed.sentiment_score == 50
+
+
+def test_optional_ticker_decoration_does_not_double_count_the_same_news_title():
+    from src.search_service import SearchService
+    left = "样本(600001.SH):AI业务累计收入增长"
+    right = "样本:AI业务累计收入增长"
+    assert SearchService._dedup_title_key(left) == SearchService._dedup_title_key(right)
+    assert SearchService._dedup_title_key(right) != SearchService._dedup_title_key("样本:AI业务累计收入下滑")
+    assert SearchService._dedup_title_key("样本(202612)经营月报") != SearchService._dedup_title_key("样本(202611)经营月报")
+    assert SearchService._dedup_title_key("(600001)回购公告") != SearchService._dedup_title_key("(300001)回购公告")

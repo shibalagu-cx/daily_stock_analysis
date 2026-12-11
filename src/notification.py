@@ -444,6 +444,9 @@ class NotificationService(
         report_date: Optional[str] = None,
     ) -> str:
         """Generate the aggregate report content used by merge/save/push paths."""
+        if getattr(getattr(self, "_config", None), "trading_mode", False) is True:
+            from src.services.trading_report import render_trading_report
+            return render_trading_report(results, report_date=report_date)
         normalized_type = self._normalize_report_type(report_type)
         if normalized_type == ReportType.BRIEF:
             return self.generate_brief_report(results, report_date=report_date)
@@ -1346,6 +1349,9 @@ class NotificationService(
             Markdown 格式的决策仪表盘日报
         """
         config = get_config()
+        if getattr(config, "trading_mode", False) is True:
+            from src.services.trading_report import render_trading_report
+            return render_trading_report(results, report_date=report_date)
         report_language = self._get_report_language(results)
         labels = get_report_labels(report_language)
 
@@ -1714,6 +1720,9 @@ class NotificationService(
             完整决策仪表盘
         """
         config = get_config()
+        if getattr(config, "trading_mode", False) is True:
+            from src.services.trading_report import render_trading_report
+            return render_trading_report(results)
         report_language = self._get_report_language(results)
         labels = get_report_labels(report_language)
         if getattr(config, 'report_renderer_enabled', False) and results:
@@ -1989,6 +1998,9 @@ class NotificationService(
         Returns:
             Brief markdown content.
         """
+        if getattr(getattr(self, "_config", None), "trading_mode", False) is True:
+            from src.services.trading_report import render_trading_report
+            return render_trading_report(results, report_date=report_date)
         if report_date is None:
             report_date = get_market_now('cn').strftime('%Y-%m-%d')
         report_language = self._get_report_language(results)
@@ -2051,6 +2063,9 @@ class NotificationService(
         Returns:
             Markdown 格式的单股报告
         """
+        if getattr(getattr(self, "_config", None), "trading_mode", False) is True:
+            from src.services.trading_report import render_trading_report
+            return render_trading_report([result])
         report_date = get_market_now('cn').strftime('%Y-%m-%d %H:%M')
         report_language = self._get_report_language(result)
         labels = get_report_labels(report_language)
@@ -2782,6 +2797,11 @@ class NotificationService(
         Returns:
             Structured dispatch diagnostics.
         """
+        if getattr(getattr(self, "_config", None), "trading_mode", False) is True and route_type == "report":
+            from src.services.trading_report import compact_market_report
+            compact = compact_market_report(content)
+            if compact != content:
+                content, structured_payload = compact, None
         context_success = self.send_to_context(content)
         if not self.should_broadcast_static_channels():
             if context_success:
@@ -2986,6 +3006,11 @@ class NotificationService(
         Returns:
             是否至少有一个渠道发送成功
         """
+        if getattr(getattr(self, "_config", None), "trading_mode", False) is True and route_type == "report":
+            from src.services.trading_report import compact_market_report
+            compact = compact_market_report(content)
+            if compact != content:
+                content, structured_payload = compact, None
         result = self.send_with_results(
             content,
             email_stock_codes=email_stock_codes,

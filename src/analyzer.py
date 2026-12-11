@@ -40,7 +40,7 @@ from src.config import (
     get_explicit_llm_channel_model_provider,
     resolve_news_window_days,
 )
-from src.core.stock_execution_context import is_current_stock_cancelled, raise_if_stock_cancelled
+from src.core.stock_execution_context import is_current_stock_cancelled, raise_if_stock_cancelled, get_current_stock_cancellation
 from src.llm.hermes import (
     HERMES_CHANNEL_NAME,
     build_hermes_redaction_values,
@@ -1310,7 +1310,7 @@ def validate_sniper_price_sanity(
             and stop_loss < ref_entry < take_profit
         ):
             reward_risk = (take_profit - ref_entry) / (ref_entry - stop_loss)
-            if reward_risk < 1.0:
+            if reward_risk < 1.0 and not math.isclose(reward_risk, 1.0, rel_tol=1e-9):
                 warnings.append("reward_risk_below_1")
 
     # Check ordered downside conditions, resolving MA references from actual data.
@@ -1427,6 +1427,13 @@ def normalize_intraday_volume_claims(result, context):
             else:
                 checks.append(check)
         battle["action_checklist"] = checks
+
+
+def _integrity_retry_has_budget():
+    """Do not start another whole report with less than a minute remaining."""
+    token = get_current_stock_cancellation()
+    remaining = token.remaining_seconds() if token is not None else None
+    return remaining is None or remaining >= 60
 
 
 def stabilize_decision_with_structure(
@@ -4082,6 +4089,12 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         router_model_names = set(get_configured_llm_models(config.llm_model_list))
         for model in models_to_try:
             raise_if_stock_cancelled()
+            token = get_current_stock_cancellation()
+            remaining = token.remaining_seconds() if token is not None else None
+            if remaining is not None:
+                if remaining <= 5:
+                    raise TimeoutError("Insufficient stock budget for another model request")
+                requested_timeout = min(float(requested_timeout or remaining), remaining - 5)
             last_model = model
             origins = route_deployment_origins(config.llm_model_list, model)
             model_stream = bool(stream and not origins.has_hermes)
@@ -4696,7 +4709,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 )
                 if pass_integrity:
                     break
-                if retry_count < max_retries:
+                if retry_count < max_retries and _integrity_retry_has_budget():
                     current_prompt = self._build_integrity_retry_prompt(
                         prompt,
                         response_text,
@@ -4716,6 +4729,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     )
                 else:
                     self._apply_placeholder_fill(result, missing_fields)
+                    if isinstance(result.dashboard, dict):
+                        result.dashboard["report_integrity"] = {"status": "partial", "missing_fields": list(missing_fields)}
                     logger.warning(
                         "[LLM Integrity] Missing required fields %s, filled with placeholders (non-blocking)",
                         missing_fields,
@@ -4860,6 +4875,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             context.get("market_phase_context"),
             report_language=report_language,
         )
+        if isinstance(context.get("trading_objective"), dict):
+            prompt += "\n### Trading objective / 交易目标\n" + json.dumps(context["trading_objective"], ensure_ascii=False) + "\n"
         daily_market_context_section = format_daily_market_context_prompt_section(
             context.get("daily_market_context"),
             report_language=report_language,
@@ -5816,6 +5833,23 @@ Output the complete Decision Dashboard in JSON format."""
             data = json.loads(repaired)
         if not isinstance(data, dict):
             raise TypeError("json_root_not_object")
+        # Recognize one observed alternate shape without guessing prices,
+        # scores or absent sections. Ambiguous/multiple JSON remains rejected.
+        if ("dashboard" not in data and isinstance(data.get("core_conclusion"), str)
+                and isinstance(data.get("technical_analysis"), dict)
+                and re.fullmatch(r"\d{6}", str(data.get("stock_code", "")))
+                and data.get("decision_type") in {"buy", "hold", "sell"}):
+            from copy import deepcopy
+            original = deepcopy(data)
+            data = dict(data)
+            dashboard = {"core_conclusion": {"one_sentence": data["core_conclusion"]},
+                         "flat_output_original": original}
+            for key in ("intelligence", "battle_plan", "phase_decision", "data_perspective"):
+                if isinstance(data.get(key), dict):
+                    dashboard[key] = deepcopy(data[key])
+            data["dashboard"] = dashboard
+            data["analysis_summary"] = data["core_conclusion"]
+            data["technical_analysis"] = str(data["technical_analysis"].get("summary") or "")
         return data
 
     @staticmethod

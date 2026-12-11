@@ -3886,6 +3886,8 @@ class SearchService:
     @staticmethod
     def _dedup_title_key(title: Any) -> str:
         text = unicodedata.normalize("NFKC", str(title or "")).strip().casefold()
+        # Optional exchange-qualified ticker decoration is not a second event.
+        text = re.sub(r"(?<=[\u4e00-\u9fffA-Za-z])[（(][036489]\d{5}(?:\.[a-z]{1,4})?[)）]", "", text)
         text = text.replace("−", "-").replace("﹣", "-").replace("－", "-")
         text = re.sub(r"([+-])\s+(?=\d|\.\d)", r"\1", text)
         text = re.sub(r"(?<!\d)\.(?=\d)", "0.", text)

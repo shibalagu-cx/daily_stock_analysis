@@ -1538,6 +1538,11 @@ class StockAnalysisPipeline:
         if (enhanced.get('today') or {}).get('is_partial_bar') is True:
             enhanced['volume_comparison_basis'] = 'intraday_partial'
             enhanced['volume_change_ratio'] = None
+        if getattr(self.config, "trading_mode", False) is True:
+            enhanced["trading_objective"] = {
+                "holding_period": "5-10 trading sessions, approximately 1-2 weeks",
+                "instructions": "Provide conditional entries, stop-loss, profit targets and invalidation conditions using supplied verified prices. Keep the canonical dashboard JSON schema. News is internal evidence; synthesize its trading implications rather than listing headlines. Do not infer investor intent or invent missing data.",
+            }
         return enhanced
 
     def _attach_belong_boards_to_fundamental_context(
@@ -4169,6 +4174,12 @@ class StockAnalysisPipeline:
 
         if not dry_run:
             known = {r.code for r in results} | {r["code"] for r in self._last_run_failures}
+            selection = getattr(self, "_trading_selection", None)
+            if isinstance(selection, dict):
+                for result in results:
+                    if not isinstance(result.dashboard, dict):
+                        result.dashboard = {}
+                    result.dashboard["trading_selection"] = selection
             self._last_run_failures.extend({"code": code, "reason": "timeout"} for code in stock_codes if code not in known)
             if results and self._last_run_failures:
                 if not isinstance(getattr(results[0], "dashboard", None), dict):

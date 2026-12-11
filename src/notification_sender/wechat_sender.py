@@ -96,6 +96,8 @@ class WechatSender:
                 except ValueError:
                     accepted = self._send_report_file(section, timeout_seconds=timeout_seconds)
                 else:
+                    if len(chunks) == 1:
+                        chunks[0] += "\n\n📄 1/1"
                     try:
                         accepted = self._send_wechat_pages(chunks, timeout_seconds=timeout_seconds)
                     except Exception as exc:

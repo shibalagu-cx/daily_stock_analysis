@@ -1067,6 +1067,9 @@ def run_full_analysis(
         # 命令行参数 --single-notify 覆盖配置（#55）
         if getattr(args, 'single_notify', False):
             config.single_stock_notify = True
+        if getattr(config, "trading_mode", False) is True:
+            # Grade the complete shortlist before publishing recommendation cards.
+            config.single_stock_notify = False
 
         # Issue #190: 个股与大盘复盘合并推送
         merge_notification = (
@@ -1107,6 +1110,15 @@ def run_full_analysis(
             and getattr(config, 'daily_market_context_enabled', True)
         )
         analysis_reference_time = datetime.now(timezone.utc)
+        trading_selection = None
+        if getattr(config, "trading_mode", False) is True:
+            from src.services.daily_recommendations import augment_trading_batch
+            stock_codes, analysis_targets, trading_selection = augment_trading_batch(
+                config, stock_codes, analysis_targets,
+                use_watchlist=(using_config_stock_list or (
+                    getattr(args, "_uses_config_watchlist", False) is True and not getattr(args, "stocks", None))),
+                dry_run=getattr(args, "dry_run", False), portfolio=portfolio_stock_codes is not None,
+            )
         daily_market_context_target_date = None
         if should_use_daily_market_context:
             daily_market_context_target_date = _resolve_daily_market_context_target_date(
@@ -1126,6 +1138,7 @@ def run_full_analysis(
             daily_market_context_enabled=should_use_daily_market_context,
             daily_market_context_allow_generate=should_use_daily_market_context,
         )
+        pipeline._trading_selection = trading_selection
         if should_use_daily_market_context:
             # Prompt-side context can reuse historical summaries, while full-merge
             # content must avoid silently reusing unrelated historical reports.
@@ -1318,7 +1331,11 @@ def run_full_analysis(
         if merge_notification and (results or market_report) and not args.no_notify:
             parts = []
             if market_report:
-                parts.append(_market_report_with_heading(market_report))
+                market_push = _market_report_with_heading(market_report)
+                if getattr(config, "trading_mode", False) is True:
+                    from src.services.trading_report import compact_market_report
+                    market_push = compact_market_report(market_push)
+                parts.append(market_push)
             if results:
                 dashboard_content = pipeline.notifier.generate_aggregate_report(
                     results,
@@ -1943,6 +1960,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 1
             stock_codes, analysis_targets = resolved
             logger.info(f"GitHub Actions default STOCK_LIST: {stock_codes}")
+            args._uses_config_watchlist = True
 
     # === 处理 --webui / --webui-only 参数，映射到 --serve / --serve-only ===
     if args.webui:

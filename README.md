@@ -27,6 +27,8 @@
 
 简体中文 | [English](docs/README_EN.md) | [繁體中文](docs/README_CHT.md)
 
+本分支支持[交易推送模式](docs/analysis-quality.md#自选股交易卡与每日荐股)：自选股买卖条件、止损止盈；每日最多 5 只沪深主板/创业板候选，10 元以内优先；新闻内部分析，大盘仅推摘要。
+
 </div>
 
 > [!TIP]

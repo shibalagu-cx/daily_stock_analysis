@@ -480,6 +480,11 @@ jobs:
           # 运行配置 ⬅️ 新增！
           # ==========================================
           REPORT_TYPE: ${{ vars.REPORT_TYPE || secrets.REPORT_TYPE || 'simple' }}
+          # Trading cards plus one pre-market candidate batch; manual full also screens.
+          TRADING_MODE: ${{ vars.TRADING_MODE || 'true' }}
+          DAILY_RECOMMENDATION_COUNT: ${{ vars.DAILY_RECOMMENDATION_COUNT || '5' }}
+          DAILY_RECOMMENDATION_PREFERRED_PRICE: ${{ vars.DAILY_RECOMMENDATION_PREFERRED_PRICE || '10' }}
+          ANALYSIS_TRIGGER_MODE: ${{ steps.news-policy.outputs.mode }}
           REPORT_LANGUAGE: ${{ vars.REPORT_LANGUAGE || secrets.REPORT_LANGUAGE || '' }}
           REPORT_SHOW_LLM_MODEL: ${{ vars.REPORT_SHOW_LLM_MODEL || secrets.REPORT_SHOW_LLM_MODEL || 'true' }}
           SINGLE_STOCK_NOTIFY: ${{ vars.SINGLE_STOCK_NOTIFY || secrets.SINGLE_STOCK_NOTIFY || 'false' }}
