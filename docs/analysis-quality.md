@@ -225,7 +225,7 @@ Admission rejects landing pages, business primers, generic automated valuations,
 
 ### 自选股交易卡与每日荐股
 
-`TRADING_MODE=true` 开启面向 1—2 周（约 5—10 个交易日）的中文交易推送模式。新闻、财报原始字段及来源仍供模型分析并保存在内部结果，推送聚焦结论、入场条件/区间、止损、止盈、空仓/持仓动作及计划失效条件。不再逐条发送新闻标题、来源链接、财务来源表、检查清单和接口降级日志。核验不足或点位冲突仍会用一句话说明，具体交易价格不得借此绕过原有数据质量护栏。
+`TRADING_MODE=true` 开启面向 1—2 周（约 5—10 个交易日）的中文交易推送模式。新闻、财报原始字段及来源仍供模型分析并保存在内部结果，推送聚焦结论、入场条件/区间、止损、止盈、持仓退出条件及行情时点。不再逐条发送新闻标题、来源链接、财务来源表、检查清单和接口降级日志。核验不足或点位冲突仍会用一句话说明，具体交易价格不得借此绕过原有数据质量护栏。
 
 | 配置 | 默认值 | 作用 |
 | --- | --- | --- |
@@ -240,12 +240,19 @@ Admission rejects landing pages, business primers, generic automated valuations,
 
 候选范围固定为沪深主板与创业板（含 300/301），排除科创板、北交所及 B 股。股票名称及显式状态中的 ST、退市风险、停牌标记被剔除，零成交、无效价格及关键字段缺失也不进入初筛。复用内置 balanced_alpha 的流动性、估值、活跃度、稳定性等基础过滤与因子计算，初筛至少 60 分，再优先 10 元内并按得分排序；不额外让 LLM 分析全市场。全市场初筛仅是候选发现，最终还需逐股行情、财报、技术面及内部新闻研判；不把快照分数冒充买入信号或成功概率。
 
-发现阶段有 90 秒 caller-side 上限，快照过期/失败时继续自选股流程。候选最多增加 5 次完整逐股分析，复用现有模型路由、基本面和新闻渠道、超时与失败隔离。单股计时和失败报告仍生效。为先完成复核再发布，交易模式采用批量分析后逐股消息发送，忽略 `SINGLE_STOCK_NOTIFY` 的即时发送方式；每股消息硬边界不变，单页也显示 1/1 页码，续页重复该股票身份。`REPORT_SUMMARY_ONLY` 不会删掉交易卡的买卖计划。
+发现阶段有 90 秒 caller-side 上限，快照过期/失败时继续自选股流程。首批按要求取 1 至 5 只。复核不足时，同一份快照按排序最多递补两只，最多额外分析 7 只，仍只展示通过复核的前 5 只或用户设定的更小数量。已发生单股超时则不追加递补。单股计时和失败报告仍生效。为先完成复核再发布，交易模式采用批量分析后逐股消息发送，忽略 `SINGLE_STOCK_NOTIFY` 的即时发送方式；每股消息硬边界不变，单页也显示 1/1 页码，续页重复该股票身份。`REPORT_SUMMARY_ONLY` 不会删掉交易卡的买卖计划。
 
 推荐等级是项目定义的条件分级，不是收益概率：A 需行情核验、有效的买入/止损/目标关系、至少 1.5 的计划盈亏比、明确多头确认、买入/加仓信号、评分至少 70 及财务核心齐全；B 表示有效条件计划、盈亏比不低于 1，但仍等待触发或资料不够完整；未核验、点位冲突、卖出/减仓、明确非多头、退市风险警示等为 C，不作为推荐发布。完整性补全后仍有关键缺项的报告也不推荐。价格区间按较高买入、较低止损/目标计算保守盈亏比；盈亏比等于 1 的分币价格不再因浮点误差被判为小于 1。若不足 5 只，显示实际通过数量。
 
-荐股卡展示初筛指标、模型综合理由、趋势/量价确认与可用的报告期财务事实，不转发新闻原文。超过优先价格的候选明确说明。自选股仍保留所有成功结果，失败单独列出。大盘推送最多三句完整短句，数据缺失时只说明判断受限；详细大盘报告及 AI 上下文保留。中文交易卡为本模式的固定呈现，其他语言仍可关闭模式使用原多语言报告。
+荐股卡展示等级、关键价位与条件、初筛指标、趋势量价和简要财务依据。AI 仍使用新闻，推送省略新闻列表、买入理由原文、链接及接口日志。超过优先价格的候选明确说明。自选股仍保留所有成功结果，失败单独列出。大盘推送最多三句完整短句，数据缺失时只说明判断受限；详细大盘报告及 AI 上下文保留。中文交易卡为本模式的固定呈现，其他语言仍可关闭模式使用原多语言报告。
 
 输出解析只额外兼容已观察到的一种明确扁平结构：六位 stock_code、合法 decision_type、字符串 core_conclusion 及对象 technical_analysis 同时出现。只映射已有字段，缺失评分维持中性、缺失点位不生成；原对象留在内部诊断，原始响应保留，多 JSON/含糊来源仍拒绝。完整性补全重试至少需要剩余 60 秒，请求超时不超过单股剩余预算并预留解析时间。可选代码装饰不再使同标题新闻被识别成两件事件。
 
 **English:** The opt-in Chinese trading workflow reuses the existing screening factors and per-stock analysis. Automatic pre-market runs discover at most five main-board/ChiNext candidates, prefer prices at or below CNY 10, and keep post-market runs focused on the watchlist. No persistent watchlist edits occur. Discovery is bounded to 90 seconds, and stale/failed snapshots cannot produce recommendations. Explicit symbols, dry runs and broker holdings do not expand. Existing quote, financial and plan validation remains mandatory; A/B describe readiness, not return probabilities, and invalid C candidates are withheld without padding the list. News/provenance remains internal; cards show execution conditions, thesis, available financial facts and invalidation criteria. Market pushes are shortened without replacing saved reports. Traditional multilingual reports remain available with the mode disabled. User trading preferences are registered in the shared system configuration schema with type/range validation; trusted scheduler metadata is hidden from Web settings. No new dependency, secret or database migration is introduced. Formatting evidence is provided by deterministic synthetic reports and mocked sender tests, not production group screenshots.
+
+#### 交易卡的时效与失败处理
+
+- 盘前按北京时间使用最近已收盘交易日。筛选要求上游提供可核验的交易日期、成交额、总市值、涨跌幅及估值等必要字段。日期缺失或过期会切换来源，全部不可用时仅保留自选研判。盘中技术指标要求同日且不超过 10 分钟的上游时间戳，收盘快照按交易所收盘时点核验。
+- 风险标志可识别数值、字符串、全角名称和停牌状态。近窗口内公司退市或停牌线索独立阻止入选。经典分析路径的风险检索未完成时也不入选。没有有效点位组合时只解释缺项，不以参考价替代交易位。
+- 单股可选补充查询为后续模型分析预留 90 秒，实际可用时间仍受历史行情、必需数据获取和总超时限制。不会为了凑满名额降低复核标准。
+- 自动任务按发送批次和页号核对微信接口回执。少页或缺少整批完成记录会标为未确认。上一轮已启动后失败且未告警时，兜底任务仅告警，不重复向群内发送可能已送达的报告。接口接受不等于终端已读。

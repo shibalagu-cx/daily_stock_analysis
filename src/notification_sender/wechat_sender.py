@@ -89,6 +89,8 @@ class WechatSender:
         # A stock is a hard delivery boundary, even when two stocks would fit.
         sections = split_stock_report_sections(sanitized_content)
         if sections:
+            batch_id = uuid.uuid4().hex
+            logger.info("WeChat Work stock batch started batch_id=%s stocks=%d", batch_id, len(sections))
             all_ok = True
             for index, (heading, section) in enumerate(sections):
                 try:
@@ -106,6 +108,8 @@ class WechatSender:
                 all_ok = accepted and all_ok
                 if index + 1 < len(sections):
                     time.sleep(1)
+            logger.info("WeChat Work stock batch finished batch_id=%s status=%s",
+                        batch_id, "accepted" if all_ok else "incomplete")
             return all_ok
 
         # 检查字节长度，超长则分批发送

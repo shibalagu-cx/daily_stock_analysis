@@ -11,6 +11,8 @@ from datetime import datetime
 
 from src.core.trading_calendar import get_market_now
 from src.formatters import format_analysis_failures, strip_hidden_markdown_metadata
+from src.services.empty_news import listing_warning
+from src.services.daily_recommendations import risky_name
 from src.utils.sniper_points import extract_sniper_points
 
 
@@ -59,9 +61,28 @@ def _plan_prices(result):
     return values
 
 
+def _risk_veto(result):
+    dash = _mapping(getattr(result, "dashboard", None))
+    return (dash.get("listing_risk_veto") or risky_name(getattr(result, "name", ""))
+            or listing_warning(_mapping(dash.get("intelligence")).get("risk_alerts") or []))
+
+
+def _trade_text(value):
+    """Only complete decision sentences, never a bibliography or a raw URL."""
+    text = strip_hidden_markdown_metadata(str(value or ""))
+    text = re.sub(r"\[[^]\n]*\]\([^)\n]*\)", "", text)
+    text = re.sub(r"^\s*(?:理想买入点|止损位|目标位|持仓者|空仓者)[：:]\s*", "", text)
+    sentences = re.split(r"(?<=[。！？])|\n+", text)
+    return " ".join(s.strip() for s in sentences if s.strip(" 。！？") and not re.search(
+        r"https?://|www\.|[a-z0-9-]+\.(?:com|net|org|cn)\b|新闻|来源|研报|公告|报道|"
+        r"检索|舆情|消息面|据悉|据.{0,8}披露|财联社|东方财富|证券之星|今日头条", s, re.I))
+
+
 def recommendation_grade(result):
     """Grades measure evidence/entry readiness, never a probability of returns."""
     dash = _mapping(getattr(result, "dashboard", None))
+    if _mapping(_mapping(dash.get("data_perspective")).get("price_sanity")).get("suppressed"):
+        return "C", "交易计划存在点位冲突"
     if not getattr(result, "success", True) or _quality(result).get("status") != "verified":
         return "C", "行情或分析尚未通过核验"
     if _mapping(dash.get("report_integrity")).get("status") == "partial":
@@ -77,10 +98,10 @@ def recommendation_grade(result):
     trend = _mapping(_mapping(dash.get("data_perspective")).get("trend_status"))
     if action in {"sell", "reduce"} or trend.get("is_bullish") is False:
         return "C", "趋势或操作结论不支持入选"
-    alerts = _mapping(dash.get("intelligence")).get("risk_alerts") or []
-    if any(re.search(r"退市风险|终止上市|风险警示", str(alert))
-           and not re.search(r"未发现|未见|不存在|无退市", str(alert)) for alert in alerts):
-        return "C", "存在退市或风险警示线索，暂不推荐"
+    if dash.get("risk_search_complete") is False:
+        return "C", "风险检索未完成，暂不入选"
+    if _risk_veto(result):
+        return "C", "存在上市或交易状态风险，暂不推荐"
     financial = _financial(result)
     financial_complete = all(_number(financial.get(key)) is not None for key in (
         "revenue", "net_profit_parent", "net_profit_deducted", "operating_cash_flow"))
@@ -99,74 +120,71 @@ def _card(result, *, recommendation=None):
     sanity = _mapping(_mapping(dash.get("data_perspective")).get("price_sanity"))
     verified = quality.get("status") == "verified"
     partial = _mapping(dash.get("report_integrity")).get("status") == "partial"
-    plan_usable = verified and not sanity.get("suppressed") and not partial
+    risk = _risk_veto(result)
+    numeric = _plan_prices(result)
+    entry, stop, target = (numeric.get(k) for k in ("ideal_buy", "stop_loss", "take_profit"))
+    valid = all(_number(v) is not None for v in (entry, stop, target)) and 0 < stop < entry < target
+    exit_only = (getattr(result, "action", None) in {"sell", "reduce"} and entry is None
+                 and _number(stop) is not None and _number(target) is not None and 0 < stop < target)
+    plan_usable = verified and (valid or exit_only) and not sanity.get("suppressed") and not partial and not risk
     name, code = _text(getattr(result, "name", None)), _text(result.code)
     name = re.sub(r"([\\*_`\[\]])", r"\\\1", name)
-    action = _text(getattr(result, "operation_advice", "观望")) if plan_usable else "观望"
-    if recommendation and recommendation_grade(result)[0] == "B":
+    action = _trade_text(getattr(result, "operation_advice", "")) if plan_usable else "观望"
+    if action not in {"买入", "加仓", "持有", "观望", "卖出", "减仓", "强烈买入", "强烈卖出"}:
+        action = "观望"
+    grade = recommendation_grade(result)[0] if recommendation else None
+    if grade == "B":
         action = "条件观察"
-    lines = [f"### ⚪ **{action}** | {name}({code})", ""]
-    if recommendation:
-        grade, explanation = recommendation_grade(result)
-        lines.append(f"推荐等级：{grade}｜{explanation}。")
-    conclusion = core.get("one_sentence") or getattr(result, "analysis_summary", "")
-    if conclusion and plan_usable:
-        lines.append("📌 " + _text(conclusion))
+    lines = [f"### ⚪ **{action}** | {name}({code})"]
     price = _number(getattr(result, "current_price", None))
+    header = [f"推荐等级：{grade}"] if grade else []
     if verified and price is not None and price > 0:
-        lines.append(f"参考价：{price:.2f}元")
+        header.append(f"参考价 {price:.2f}元")
+    if plan_usable and valid and getattr(result, "action", None) not in {"sell", "reduce"}:
+        header.append(f"保守计划盈亏比：{(target-entry)/(entry-stop):.2f}")
+    if header:
+        lines.append("｜".join(header))
     if plan_usable:
+        conclusion = _trade_text(core.get("one_sentence"))
+        if conclusion:
+            lines.append("📌 " + conclusion)
         points = _mapping(battle.get("sniper_points"))
-        for key, label in (("ideal_buy", "🎯 买入条件/区间"), ("secondary_buy", "备选入场"),
-                           ("stop_loss", "🛑 止损/退出条件"), ("take_profit", "🎊 止盈/目标位")):
-            if points.get(key) not in (None, ""):
-                lines.append(f"{label}：{_text(points[key])}")
-        numeric = _plan_prices(result)
-        entry, stop, target = (numeric.get(k) for k in ("ideal_buy", "stop_loss", "take_profit"))
-        if all(value is not None for value in (entry, stop, target)) and 0 < stop < entry < target:
-            lines.append(f"保守计划盈亏比：{(target-entry)/(entry-stop):.2f}；目标位为观察条件。")
+        for key, label, value in (("ideal_buy", "🎯 买入", entry), ("stop_loss", "🛑 止损", stop),
+                                  ("take_profit", "🏁 止盈", target)):
+            if key == "ideal_buy" and (exit_only or getattr(result, "action", None) in {"sell", "reduce"}):
+                continue
+            condition = _trade_text(points.get(key))
+            lines.append(f"{label}｜{condition or f'{value:g}元（条件待核）'}")
         position = _mapping(core.get("position_advice"))
-        for key, label in (("no_position", "空仓"), ("has_position", "持仓")):
-            if position.get(key):
-                lines.append(f"{label}：{_text(position[key])}")
+        exit_rule = _trade_text(position.get("has_position")) or _trade_text(
+            _mapping(battle.get("position_strategy")).get("risk_control"))
+        if exit_rule and exit_rule not in (conclusion, _trade_text(points.get("stop_loss"))):
+            lines.append("持仓｜" + exit_rule)
     else:
-        reason = "报告关键字段缺失" if partial else "点位冲突，交易计划待复核" if sanity.get("suppressed") else "重要行情未通过核验"
-        lines.append(f"⚠️ {reason}，本次暂不给出具体交易价位。")
+        reason = ("上市或交易状态风险待核" if risk else "报告关键字段缺失" if partial else
+                  "重要行情未通过核验" if not verified else "点位冲突，交易计划待复核" if sanity.get("suppressed")
+                  else "交易计划不完整或点位冲突")
+        lines.append(f"⚠️ {reason}，暂不提供交易价位。")
     if recommendation:
-        lines.extend(["", "入选依据："])
-        for reason in recommendation.get("reasons", []):
-            lines.append("- " + _text(reason))
-        # The model's synthesis is retained; raw headlines/links are not sent.
-        thesis = getattr(result, "buy_reason", "")
-        if thesis and thesis != conclusion:
-            lines.append("- 综合研判：" + _text(thesis))
+        reasons = [_trade_text(r).rstrip("。") for r in recommendation.get("reasons", [])]
         perspective = _mapping(dash.get("data_perspective"))
-        trend = _mapping(perspective.get("trend_status"))
-        if trend.get("ma_alignment"):
-            lines.append("- 趋势确认：" + _text(trend["ma_alignment"]))
-        volume = _mapping(perspective.get("volume_analysis"))
-        if volume.get("volume_status"):
-            lines.append("- 量价条件：" + _text(volume["volume_status"]))
+        reasons.extend([_trade_text(_mapping(perspective.get(key)).get(field)).rstrip("。")
+                        for key, field in (("trend_status", "ma_alignment"), ("volume_analysis", "volume_status"))])
+        lines.append("入选依据｜" + " · ".join(dict.fromkeys(filter(None, reasons))))
         preferred = recommendation.get("preferred_max_price", 10)
         latest_price = price if price is not None else _number(recommendation.get("snapshot_price"))
         if latest_price is not None and latest_price > preferred:
-            lines.append(f"- 价格高于{preferred:g}元优先区间；入选依据见综合条件，入场仍须按最新价格与触发条件复核。")
+            lines.append(f"价格高于{preferred:g}元优先区间。")
         financial = _financial(result)
         facts = []
-        for key, label in (("revenue", "营收"), ("net_profit_parent", "归母净利"),
-                           ("net_profit_deducted", "扣非净利"), ("operating_cash_flow", "经营现金流")):
-            number = _number(financial.get(key))
-            if number is not None:
-                facts.append(f"{label}{number / 1e8:.2f}亿元")
+        for key, label in (("net_profit_deducted", "扣非净利"), ("operating_cash_flow", "经营现金流")):
+            value = _number(financial.get(key))
+            if value is not None:
+                amount = f"{value/1e8:.2f}亿元" if abs(value) >= 1e8 else f"{value/1e4:.2f}万元"
+                facts.append(label + amount)
         if facts:
-            basis = "年初累计" if financial.get("period_basis") == "year_to_date" else "口径见财报"
-            lines.append(f"- 盈利与现金流（{financial.get('report_date', '报告期待核实')}，{basis}）：" + "；".join(facts) + "。")
-        else:
-            lines.append("- 财务资料不足，等级限于条件观察，不能据此认定低估。")
-    # Keep actionable invalidation conditions, without a news bulletin.
-    invalidators = _mapping(battle.get("position_strategy")).get("risk_control")
-    if plan_usable and invalidators:
-        lines.append("失效条件：" + _text(invalidators))
+            basis = "累计" if financial.get("period_basis") == "year_to_date" else ""
+            lines.append(f"{financial.get('report_date') or '报告期待核'}{basis}｜" + " · ".join(facts))
     date = quality.get("quote_date") or quality.get("session_date")
     if date:
         stamp = quality.get("provider_timestamp")
@@ -177,7 +195,7 @@ def _card(result, *, recommendation=None):
             stamp = moment.astimezone(get_market_now("cn").tzinfo).strftime("%H:%M")
         except (ValueError, TypeError):
             stamp = "完整日线" if quality.get("snapshot_kind") == "daily_close" else "时点未提供"
-        lines.append(f"行情截至：{date} {stamp}｜研判周期：1—2周")
+        lines.append(f"行情 {date} {stamp}")
     return "\n".join(lines)
 
 
@@ -191,23 +209,24 @@ def render_trading_report(results, *, report_date=None, selection=None):
     candidates = _mapping(selection.get("candidates"))
     watch_codes = set(selection.get("watch_codes", [r.code for r in results]))
     day = report_date or get_market_now("cn").strftime("%Y-%m-%d")
-    lines = [f"## 🎯 {day} 自选股交易计划", "", "研判周期：1—2周；按触发条件执行。"]
+    lines = [f"## 🎯 {day} 自选股交易计划 · 1—2周", ""]
     failures = format_analysis_failures(results, "zh")
     if failures:
         lines.extend([failures, ""])
-    selected = []
+    qualified = [r for r in results if candidates.get(r.code) and recommendation_grade(r)[0] in {"A", "B"}]
+    qualified.sort(key=lambda r: (recommendation_grade(r)[0], candidates[r.code].get("rank", 0)))
+    selected = qualified[:max(1, min(5, selection.get("requested", 5)))]
+    selected_codes = {r.code for r in selected}
     for result in results:
         candidate = candidates.get(result.code)
-        if candidate and recommendation_grade(result)[0] in {"A", "B"}:
-            selected.append(result)
         if result.code in watch_codes:
-            lines.extend([_card(result, recommendation=candidate if result in selected else None), "\n---\n"])
+            lines.extend([_card(result, recommendation=candidate if result.code in selected_codes else None), "\n---\n"])
     if not any(r.code in watch_codes for r in results):
         lines.append("本次没有已完成的自选股研判。")
     if selection:
         preferred = selection.get("preferred_max_price", 10)
         lines.extend([f"## 🔎 每日荐股｜通过复核 {len(selected)}/{selection.get('requested', 5)} 只", "",
-                      f"范围：沪深主板＋创业板；排除科创板、ST、退市风险及停牌。{preferred:g}元内优先。",
+                      f"{preferred:g}元内优先 · 1—2周",
                       "A：条件较完整；B：等待触发。等级不是收益概率。"])
         overlap = sum(result.code in watch_codes for result in selected)
         if overlap:
@@ -217,8 +236,7 @@ def render_trading_report(results, *, report_date=None, selection=None):
         for result in selected:
             if result.code in watch_codes:
                 continue
-            else:
-                lines.extend([_card(result, recommendation=candidates[result.code]), "\n---\n"])
+            lines.extend([_card(result, recommendation=candidates[result.code]), "\n---\n"])
         if selection.get("unavailable"):
             lines.append("全市场筛选数据暂不可用；自选股分析独立完成。")
     lines.append(f"生成时间：{get_market_now('cn'):%Y-%m-%d %H:%M CST}")
@@ -235,9 +253,10 @@ def compact_market_report(content):
     heading = next((line.lstrip("# ") for line in text.splitlines() if line.strip()), "大盘简报")
     if re.search(r"数据未验证|暂不提供市场评分|重要市场行情尚未|关键市场宽度.*不完整", text):
         return f"📈 {heading}\n指数或市场宽度数据不完整，本次仅保留中性观察；不据此给出市场评分和仓位建议。"
-    overview = re.split(r"一、盘面总览", text, maxsplit=1)[-1]
+    overview = re.split(r"一、盘面总览|一[、.]\s*市场[^\n]*", text, maxsplit=1)[-1]
     overview = re.split(r"\n(?:二、|## )", overview, maxsplit=1)[0]
-    sentences = re.split(r"(?<=[。！？])\s*", re.sub(r"\n+", " ", overview).strip())
+    overview = "\n".join(line for line in overview.splitlines() if not line.strip().startswith(("参考交易日", "|", "-")))
+    sentences = re.split(r"(?<=[。！？])\s*", _trade_text(overview))
     chosen, size = [], 0
     for sentence in sentences:
         if not sentence or sentence.startswith(("|", "-", "参考交易日")):

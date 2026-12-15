@@ -18,10 +18,21 @@ news_result_count 因此退居第二位，只用来解释「确实没有证据�
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any, Optional, Tuple
 
 from src.report_language import SUPPORTED_REPORT_LANGUAGES
+
+
+def listing_warning(text):
+    """Keep negation local to a clause. Never discard an unrelated positive risk signal."""
+    for clause in re.split(r"[，,。；;！？\n]|但是?|然而|不过|却", str(text)):
+        for hit in re.finditer(r"退市风险|终止上市|风险警示|暂停上市|停牌|delisting risk|trading halt", clause, re.I):
+            if not re.search(r"(?:未发现|未见|未检索到|不存在|没有|未被|无|已撤销|已解除|no )"
+                             r"(?:任何|相关|公司|被实施|实施|新增|的|重大|近期|退市)*\s*$", clause[:hit.start()], re.I):
+                return True
+    return False
 
 
 def guard_news_claims(result, *, max_age_days=3, now=None):
@@ -30,7 +41,6 @@ def guard_news_claims(result, *, max_age_days=3, now=None):
     Apply before persistence in both classic and Agent pipelines. Raw responses
     and the caller's original dashboard remain available for internal inspection.
     """
-    import re
     from copy import deepcopy
     from datetime import datetime, timedelta
     from urllib.parse import urlparse
@@ -44,7 +54,9 @@ def guard_news_claims(result, *, max_age_days=3, now=None):
     result.dashboard = dashboard
     intel = dashboard.get("intelligence")
     if not isinstance(intel, dict):
-        return
+        intel = {}
+    if listing_warning(intel.get("risk_alerts", [])):
+        dashboard["listing_risk_veto"] = True
     now = now or get_market_now(get_market_for_stock(getattr(result, "code", "")))
     english = getattr(result, "report_language", "zh") == "en"
     sources = []
@@ -64,6 +76,8 @@ def guard_news_claims(result, *, max_age_days=3, now=None):
             day = None
         recent = day is not None and now.date() - timedelta(days=max(1, int(max_age_days))) <= day <= now.date()
         dimension_ok = source.get("dimension") in {"latest_news", "announcements", "risk_check"}
+        if recent and dimension_ok and listing_warning(surface):
+            dashboard["listing_risk_veto"] = True
         terms = {term.casefold() for term in regulatory.findall(surface)}
         try:
             host = (urlparse(str(source.get("url") or "")).hostname or "").lower()
@@ -95,7 +109,7 @@ def guard_news_claims(result, *, max_age_days=3, now=None):
             if field == "positive_catalysts" and non_event.search(text):
                 removed += 1
                 continue
-            if field == "risk_alerts" and (absence.search(text) or re.search(r"(?:no|without) (?:verified |recent )?(?:news|evidence).{0,20}(?:found|identified)|search.{0,20}did not find", text, re.I)):
+            if field == "risk_alerts" and not listing_warning(text) and (absence.search(text) or re.search(r"(?:no|without) (?:verified |recent )?(?:news|evidence).{0,20}(?:found|identified)|search.{0,20}did not find", text, re.I)):
                 removed += 1
                 continue
             if (field == "risk_alerts" and technical.search(text)

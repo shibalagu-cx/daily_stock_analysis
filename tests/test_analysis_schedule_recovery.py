@@ -91,7 +91,8 @@ def test_attempted_analysis_or_uncertain_alert_is_not_automatically_replayed(nam
     earlier = run(9, "37 0 * * 2-5", "2026-12-08T00:37:00Z", conclusion="failure")
     lookup = lambda run_id: jobs(name, status, conclusion) if run_id == 9 else []
     context = schedule.decide_schedule(at("2026-12-08T08:48:00+08:00"), run(), [earlier], lookup, "main")
-    assert context["action"] == "skip" and context["previous_url"] == earlier["html_url"]
+    expected = "alert" if name == schedule.ANALYSIS_STEP and status == "completed" else "skip"
+    assert context["action"] == expected and context["previous_url"] == earlier["html_url"]
 
 
 def test_same_run_id_rerun_cannot_bypass_previous_attempt_evidence():
@@ -295,3 +296,20 @@ def test_workflow_guards_every_business_step_and_preserves_manual_choices():
     assert "always()" in steps[schedule.SUMMARY_STEP]["if"]
     assert "alert == 'true'" in steps[schedule.ALERT_STEP]["if"]
     assert "GITHUB_TOKEN" not in steps[schedule.ANALYSIS_STEP]["env"]
+
+
+def test_missing_pages_and_unfinished_stock_batch_cannot_be_masked_by_market_report():
+    accepted = "Succeeded: 4, failed: 0\nWeChat Work delivery page status=accepted delivery_id=market page=1/1\n"
+    for evidence in ("WeChat Work delivery started delivery_id=s pages=2",
+                     "WeChat Work delivery page status=accepted delivery_id=s page=1/3",
+                     "WeChat Work stock batch started batch_id=s stocks=4"):
+        assert schedule.business_outcome(accepted + evidence, "success", True) == "delivery_unconfirmed"
+    pages = "".join(f"WeChat Work delivery page status=accepted delivery_id=s page={i}/3\n" for i in (2, 1, 3))
+    assert schedule.business_outcome(accepted + pages + pages, "success", True) == "completed"
+
+
+def test_market_page_alone_does_not_confirm_stock_cards():
+    log = ("Trading report delivery expected\nSucceeded: 4, failed: 0\n"
+           "WeChat Work delivery page status=accepted delivery_id=market page=1/1\n")
+    assert schedule.business_outcome(log, "success", True) == "delivery_unconfirmed"
+    assert schedule.business_outcome(log + "Trading WeChat report result=accepted", "success", True) == "completed"

@@ -382,3 +382,119 @@ def test_optional_ticker_decoration_does_not_double_count_the_same_news_title():
     assert SearchService._dedup_title_key(right) != SearchService._dedup_title_key("样本:AI业务累计收入下滑")
     assert SearchService._dedup_title_key("样本(202612)经营月报") != SearchService._dedup_title_key("样本(202611)经营月报")
     assert SearchService._dedup_title_key("(600001)回购公告") != SearchService._dedup_title_key("(300001)回购公告")
+
+
+@pytest.mark.parametrize("mutation", [
+    {"name": "*ＳＴ样本"}, {"code": "600001.HK"}, {"code": "600001.SZ"},
+    {"is_suspended": 1.0}, {"delisting_risk": "1.0"}, {"is_st": "是"},
+    {"is_suspended": None}, {"trade_status": "停牌一天"},
+])
+def test_strict_status_and_exchange(mutation):
+    assert eligible_universe(pd.DataFrame([row(**mutation)])).empty
+
+
+def test_warning_veto_survives_mixed_negation_and_missing_model_alerts():
+    from datetime import datetime
+    from src.services.empty_news import guard_news_claims
+    sample = result()
+    sample.dashboard["news_sources"] = [dict(title="离线样本1发布退市风险警示公告",
+        published_date="2026-12-10", url="https://www.cninfo.com.cn/test", dimension="announcements")]
+    sample.dashboard["intelligence"]["risk_alerts"] = ["2026-12-10 未发现减持，但已发布退市风险警示公告。"]
+    guard_news_claims(sample, now=datetime(2026, 12, 10))
+    assert sample.dashboard["intelligence"]["risk_alerts"]
+    sample.dashboard["intelligence"]["risk_alerts"] = []
+    assert recommendation_grade(sample)[0] == "C"
+    assert "8.8元" not in render_trading_report([sample])
+
+
+def test_live_discovery_rejects_wrong_date_and_incomplete_source_then_uses_backup(monkeypatch):
+    from src.services.screening import snapshot
+    from src.services import daily_recommendations as daily
+    frames = [pd.DataFrame([row(trade_date="20200101")]),
+              pd.DataFrame([row(trade_date="20261210")]).drop(columns=["total_mv"]),
+              pd.DataFrame([row("300001", trade_date="20261210")])]
+    fetch = Mock(side_effect=frames)
+    monkeypatch.setattr(snapshot, "fetch_cn_snapshot", fetch)
+    monkeypatch.setattr(snapshot, "_record_source_failure", Mock())
+    monkeypatch.setattr(snapshot, "_source_disabled_reason", lambda _: None)
+    monkeypatch.setattr(daily, "_selection_date", lambda: "20261210")
+    info = prepare_daily_selection(Config(stock_list=[]), [])
+    assert list(info["candidates"]) == ["300001"] and fetch.call_count == 3
+
+
+def test_push_only_contains_trade_data_and_heading_follows_first_pick():
+    from src.formatters import split_stock_report_sections
+    watch, pick = result(), result("300001")
+    pick.buy_reason = "[不该展示的报道](https://example.org/news)"
+    watch.dashboard["core_conclusion"]["one_sentence"] = "消息来源：今日头条。回踩观察。"
+    pick.dashboard["battle_plan"]["sniper_points"]["ideal_buy"] = "8元企稳。[报道](https://example.org/x)"
+    text = render_trading_report([watch, pick], selection={"watch_codes": [watch.code],
+        "candidates": {pick.code: {"reasons": ["换手率适中。"]}}})
+    assert not any(s in text for s in ("http", "报道", "今日头条"))
+    assert "8元企稳" in text and "回踩观察" in text
+    sections = split_stock_report_sections(text)
+    assert len(sections) == 2 and "每日荐股" not in sections[0][1] and "每日荐股" in sections[1][1]
+
+
+def test_market_digest_retains_overview_without_news():
+    text = compact_market_report("# 收盘简报\n一、盘面总览\n参考交易日：2026-12-10\n指数分化。\n二、指数结构\n新闻列表")
+    assert "指数分化" in text and "新闻" not in text
+
+
+def test_discovery_date_uses_previous_close_before_open(monkeypatch):
+    from datetime import datetime
+    from src.core import trading_calendar
+    from src.services.screening.snapshot import _resolve_tushare_trade_date
+    monkeypatch.delenv("TUSHARE_TRADE_DATE", raising=False)
+    pro = Mock()
+    pro.trade_cal.return_value = pd.DataFrame({"cal_date": ["20261211", "20261212", "20261214"], "is_open": [1, 0, 1]})
+    monkeypatch.setattr(trading_calendar, "get_market_now", lambda _: datetime(2026, 12, 14, 8, 37))
+    assert _resolve_tushare_trade_date(pro) == "20261211"
+    assert pro.trade_cal.call_args.kwargs["end_date"] == "20261213"
+    monkeypatch.setattr(trading_calendar, "get_market_now", lambda _: datetime(2026, 12, 14, 18, 17))
+    assert _resolve_tushare_trade_date(pro) == "20261214"
+
+
+@pytest.mark.parametrize("invalid", [True, False])
+def test_one_reserve_only_after_failed_grade_in_real_batch(invalid):
+    from src.core.pipeline import StockAnalysisPipeline
+    pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+    pipeline.config = Config(trading_mode=True, daily_market_context_enabled=False, per_stock_timeout_seconds=30)
+    pipeline.max_workers = 2
+    pipeline.fetcher_manager = Mock()
+    pipeline.db = Mock()
+    pipeline.notifier = Mock()
+    pipeline._save_local_report = Mock()
+    pipeline._trading_selection = {"watch_codes": ["600001"], "requested": 1,
+        "candidates": {"300001": {"rank": 1}}, "reserves": {"300002": {"rank": 2}, "300003": {"rank": 3}}}
+    def analyze(code, **kwargs):
+        item = result(code)
+        item.dashboard["risk_search_complete"] = not (invalid and code == "300001")
+        return item
+    pipeline.process_single_stock = Mock(side_effect=analyze)
+    inputs = ["600001", "300001"]
+    reports = pipeline.run(stock_codes=inputs, send_notification=False)
+    assert inputs == ["600001", "300001"]
+    assert pipeline.process_single_stock.call_count == 2 + int(invalid)
+    output = render_trading_report(reports)
+    assert "通过复核 1/1" in output and "300003" not in output
+    assert ("300002" in output) == invalid and ("300001" in output) != invalid
+
+
+def test_optional_enrichment_cannot_consume_last_90_seconds():
+    from src.core.pipeline import _bounded_enrichment
+    fetch = Mock()
+    token = SimpleNamespace(remaining_seconds=lambda: 75)
+    with patch("src.core.pipeline.get_current_stock_cancellation", return_value=token):
+        assert _bounded_enrichment(fetch, fallback={}) == {}
+    fetch.assert_not_called()
+
+
+def test_exit_only_plan_preserves_exit_prices_without_suggesting_a_new_entry():
+    sample = result()
+    sample.action = "reduce"
+    sample.operation_advice = "减仓"
+    del sample.dashboard["battle_plan"]["sniper_points"]["ideal_buy"]
+    text = render_trading_report([sample])
+    assert "减仓" in text and "🎯 买入" not in text and "7.6元" in text and "8.8元" in text
+    assert recommendation_grade(sample)[0] == "C"

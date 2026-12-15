@@ -104,6 +104,8 @@ from src.services.stock_list_parser import AnalysisTarget, ParseStatus
 from src.services.decision_signal_summary import summarize_decision_signal
 from src.core.stock_execution_context import (
     StockCancellationToken,
+    get_current_stock_cancellation,
+    stock_child_thread_pool,
     is_current_stock_cancelled as _is_current_stock_cancelled,
     set_current_stock_cancellation,
 )
@@ -305,6 +307,48 @@ INDEX_SKIP_MODULES = frozenset({
     "lhb",
     "corporate_events",
 })
+
+
+def _fresh_indicator_quote(quote, now, market):
+    """Use the same session/freshness checks for both realtime indicator paths."""
+    validation = getattr(quote, "quality_verification", None)
+    if isinstance(validation, dict) and validation.get("status") != "verified":
+        return False
+    from src.core.trading_calendar import _session_open_close_for_today
+    if not getattr(quote, "provider_timestamp", None):
+        return False
+    try:
+        _, close = _session_open_close_for_today(market, now)
+    except (ValueError, KeyError, TypeError):
+        return False
+    if close is not None and now.tzinfo is None:
+        close = close.replace(tzinfo=None)
+    return not assess_quote(quote, session_date=now.date().isoformat(), now=now, session_close=close,
+                            require_timestamp=True, max_age_seconds=600)["issues"]
+
+
+def _bounded_enrichment(fetch, *args, fallback=None, **kwargs):
+    """Protect the final model call within the existing per-stock deadline."""
+    token = get_current_stock_cancellation()
+    remaining = token.remaining_seconds() if token else None
+    if remaining is None:
+        return fetch(*args, **kwargs)
+    budget = remaining - 90
+    if budget <= 0:
+        logger.warning("Skipping optional enrichment to reserve stock analysis time")
+        return fallback
+    abandoned = threading.Event()
+    pool = stock_child_thread_pool(1, "bounded-enrichment", abandon_workers_when=abandoned)
+    try:
+        future = pool.submit(fetch, *args, **kwargs)
+        try:
+            return future.result(timeout=budget)
+        except TimeoutError:
+            abandoned.set()
+            logger.warning("Stock enrichment deadline reached, reserving time for analysis")
+            return fallback
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _share_image_payload(result: Any) -> Optional[Dict[str, Any]]:
@@ -772,7 +816,7 @@ class StockAnalysisPipeline:
                 logger.debug(f"{log_stock_name}({code}) skipping chip distribution for index target")
             else:
                 try:
-                    chip_data = self.fetcher_manager.get_chip_distribution(code)
+                    chip_data = _bounded_enrichment(self.fetcher_manager.get_chip_distribution, code)
                     if chip_data:
                         logger.info(
                             f"{log_stock_name}({code}) chip distribution: profit_ratio={chip_data.profit_ratio:.1%}, "
@@ -845,11 +889,12 @@ class StockAnalysisPipeline:
                     fundamental_context = dict(fundamental_context)
                     fundamental_context["belong_boards"] = []
             else:
-                fundamental_context = self._attach_belong_boards_to_fundamental_context(
-                    code,
-                    fundamental_context,
+                fundamental_context = _bounded_enrichment(
+                    self._attach_belong_boards_to_fundamental_context, code, fundamental_context,
+                    fallback=fundamental_context,
                 )
-            market_structure_context = self._build_market_structure_context(
+            market_structure_context = _bounded_enrichment(
+                self._build_market_structure_context,
                 code=code,
                 stock_name=stock_name,
                 market=market,
@@ -920,6 +965,7 @@ class StockAnalysisPipeline:
             # Step 4: 多维度情报搜索（最新消息+风险排查+业绩预期）
             news_context = None
             news_sources = []
+            intel_results = {}
             persisted_intelligence_context = self._load_persisted_intelligence_context(
                 code=code,
                 stock_name=stock_name,
@@ -940,7 +986,8 @@ class StockAnalysisPipeline:
                 # 六码机器码带入查询（Story 1.5 V7）。
                 if _is_current_stock_cancelled():
                     return None
-                intel_results = self.search_service.search_comprehensive_intel(
+                intel_results = _bounded_enrichment(
+                    self.search_service.search_comprehensive_intel, fallback={},
                     stock_code=("" if is_index else code),
                     stock_name=stock_name,
                     max_searches=5
@@ -1216,6 +1263,9 @@ class StockAnalysisPipeline:
                     if not isinstance(result.dashboard, dict):
                         result.dashboard = {}
                     result.dashboard["news_sources"] = news_sources
+                    if getattr(self.config, "trading_mode", False) is True:
+                        result.dashboard["risk_search_complete"] = bool(
+                            getattr((intel_results or {}).get("risk_check"), "success", False))
                 normalize_intraday_volume_claims(result, enhanced_context)
                 guard_news_claims(result, max_age_days=getattr(self.config, "news_max_age_days", 3))
                 self._append_daily_data_source(result, context, analysis_target)
@@ -1391,7 +1441,7 @@ class StockAnalysisPipeline:
             quote_now = get_market_now(quote_market)
             realtime_session_valid = (
                 is_market_open(quote_market, quote_now.date())
-                and not assess_quote(realtime_quote, session_date=quote_now.date().isoformat(), now=quote_now)["issues"]
+                and _fresh_indicator_quote(realtime_quote, quote_now, quote_market)
             )
         if (realtime_session_valid and trend_result and trend_result.ma5 > 0
                 and getattr(self.config, 'enable_realtime_technical_indicators', True)):
@@ -1541,7 +1591,7 @@ class StockAnalysisPipeline:
         if getattr(self.config, "trading_mode", False) is True:
             enhanced["trading_objective"] = {
                 "holding_period": "5-10 trading sessions, approximately 1-2 weeks",
-                "instructions": "Provide conditional entries, stop-loss, profit targets and invalidation conditions using supplied verified prices. Keep the canonical dashboard JSON schema. News is internal evidence; synthesize its trading implications rather than listing headlines. Do not infer investor intent or invent missing data.",
+                "instructions": "Provide conditional entries, stop-loss, profit targets and invalidation conditions using supplied verified prices. Keep the canonical dashboard JSON schema. News is internal evidence. Keep each plan field to one concise price and trigger sentence. No headlines, links, citations or news text in decision or plan fields. Do not infer investor intent or invent missing data.",
             }
         return enhanced
 
@@ -3246,7 +3296,7 @@ class StockAnalysisPipeline:
         ):
             logger.info("Realtime indicators skipped for %s: provider session is missing or mismatched", code)
             return df
-        if assess_quote(realtime_quote, session_date=market_today.isoformat(), now=market_now)["issues"]:
+        if not _fresh_indicator_quote(realtime_quote, market_now, market):
             return df
         if market and not is_market_open(market, market_today):
             return df
@@ -4104,12 +4154,11 @@ class StockAnalysisPipeline:
                     prepare_batch("prefetch")
 
             future_to_code = {}
-            for idx, code in enumerate(stock_codes):
-                target = (
-                    analysis_targets[idx]
-                    if analysis_targets is not None and idx < len(analysis_targets)
-                    else None
-                )
+            stock_codes = list(stock_codes)
+            selection = getattr(self, "_trading_selection", None)
+            reserve = dict(selection.get("reserves", {})) if isinstance(selection, dict) and not dry_run else {}
+
+            def submit_stock(code, target):
                 submit_kwargs = {
                     "skip_analysis": dry_run,
                     "single_stock_notify": False,
@@ -4125,7 +4174,10 @@ class StockAnalysisPipeline:
                     **submit_kwargs,
                 )
                 future_to_code[future] = code
+                return future
 
+            for idx, code in enumerate(stock_codes):
+                submit_stock(code, analysis_targets[idx] if analysis_targets is not None else None)
             pending = set(future_to_code.keys())
             completed_count = 0
             while pending:
@@ -4168,13 +4220,28 @@ class StockAnalysisPipeline:
                         if not dry_run:
                             self._last_run_failures.append({"code": code, "reason": "unavailable"})
 
+
+                # Only fill actual gaps after all first-pass grades are known.
+                # Do not add a second wave if a stock worker already timed out.
+                if not pending and reserve and not any(r["reason"] == "timeout" for r in self._last_run_failures):
+                    from src.services.trading_report import recommendation_grade
+                    from src.services.stock_list_parser import parse_analysis_target
+                    from src.services.screening.normalize import normalize_code
+                    candidates = selection["candidates"]
+                    known = {normalize_code(c) for c in stock_codes}
+                    passed = sum(r.code in candidates and recommendation_grade(r)[0] in {"A", "B"} for r in results)
+                    missing = max(0, selection["requested"] - passed)
+                    for code in [c for c in reserve if c not in known][:min(missing, 2)]:
+                        candidates[code] = reserve[code]
+                        stock_codes.append(code)
+                        pending.add(submit_stock(code, parse_analysis_target(code)))
+                    reserve.clear()
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
             self._batch_market_contexts = {}
 
         if not dry_run:
             known = {r.code for r in results} | {r["code"] for r in self._last_run_failures}
-            selection = getattr(self, "_trading_selection", None)
             if isinstance(selection, dict):
                 for result in results:
                     if not isinstance(result.dashboard, dict):
@@ -4224,6 +4291,9 @@ class StockAnalysisPipeline:
             success_count = len(results)
             fail_count = len(stock_codes) - success_count
         
+        if (not dry_run and results and send_notification
+                and getattr(self.config, "trading_mode", False) is True):
+            logger.info("Trading report delivery expected")
         logger.info("===== Analysis completed =====")
         logger.info(f"Succeeded: {success_count}, failed: {fail_count}, elapsed: {elapsed_time:.2f}s")
         
@@ -4650,6 +4720,8 @@ class StockAnalysisPipeline:
                         wechat_success,
                         wechat_error,
                     )
+                    if getattr(self.config, "trading_mode", False) is True:
+                        logger.info("Trading WeChat report result=%s", "accepted" if wechat_success else "incomplete")
 
                 # 其他渠道：发完整报告（避免自定义 Webhook 被 wechat 截断逻辑污染）
                 non_wechat_success = False

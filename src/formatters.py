@@ -289,9 +289,13 @@ def split_stock_report_sections(content: str) -> List[tuple[str, str]]:
     )
     matches = list(pattern.finditer(content))
     sections = []
+    boundaries = [0]
+    for previous, current in zip(matches, matches[1:]):
+        heading = content.rfind("\n## 🔎 每日荐股", previous.end(), current.start())
+        boundaries.append(heading + 1 if heading != -1 else current.start())
+    boundaries.append(len(content))
     for index, match in enumerate(matches):
-        start = 0 if index == 0 else match.start()
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
+        start, end = boundaries[index:index + 2]
         sections.append((match.group(1).strip(), content[start:end]))
     return sections
 

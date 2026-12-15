@@ -141,10 +141,18 @@ def decide_schedule(now, current, runs, jobs_for_run, default_branch):
             legacy = True
         jobs = jobs_for_run(run["id"])
         if step_started(jobs, ANALYSIS_STEP) or step_started(jobs, ALERT_STEP):
+            # A failed analysis may already have sent some cards. Alert once,
+            # never blindly replay the full production batch.
+            if (not legacy and run.get("status") == "completed" and run.get("conclusion") in
+                    {"failure", "cancelled", "timed_out"} and not step_started(jobs, ALERT_STEP)
+                    and not any(step.get("status") == "in_progress" for job in jobs for step in job.get("steps", []))
+                    and run["id"] != current["id"]):
+                context.update(action="alert", reason="previous_attempt_incomplete", previous_url=run["html_url"])
+                continue
             context.update(action="skip", reason="legacy_attempt_requires_review" if legacy else "already_attempted",
                            previous_url=run["html_url"])
             return context
-    if now > slot.latest_start:
+    if context["action"] == "run" and now > slot.latest_start:
         context.update(action="alert", reason="delivery_window_expired")
     return context
 
@@ -163,12 +171,33 @@ def delivery_counts(text):
     images = sum("WeChat Work image sent successfully" in line for line in records)
     other_errors = sum("WeChat Work report attachment" in line and (
         "failed" in line or "unknown_transport" in line) for line in records)
-    pages = {m.groups() for line in records if (m := re.search(
-        r"WeChat Work delivery page status=accepted delivery_id=(\w+).*? page=(\d+/\d+)", line))}
-    errors = {m.groups() for line in records if (m := re.search(
-        r"WeChat Work delivery page status=(?:failed|unknown_transport) delivery_id=(\w+).*? page=(\d+/\d+)", line))}
-    if any("WeChat Work delivery page status=" in line for line in records):
-        return len(pages) + attachments + images, len(errors) + other_errors
+    batches = set(re.findall(r"WeChat Work stock batch started batch_id=(\w+)", text))
+    complete = set(re.findall(r"WeChat Work stock batch finished batch_id=(\w+) status=accepted", text))
+    other_errors += len(batches - complete)
+    totals = {}
+    pages, failures = set(), set()
+    for line in records:
+        start = re.search(r"WeChat Work delivery started delivery_id=(\w+).*? pages=(\d+)", line)
+        if start:
+            ident, total = start.groups()
+            totals.setdefault(ident, set()).add(int(total))
+        page = re.search(r"WeChat Work delivery page status=(\w+) delivery_id=(\w+).*? page=(\d+)/(\d+)", line)
+        if page:
+            status, ident, index, total = page.groups()
+            totals.setdefault(ident, set()).add(int(total))
+            key = ident, int(index)
+            if status == "accepted" and 1 <= int(index) <= int(total):
+                pages.add(key)
+            else:
+                failures.add(key)
+    if totals:
+        for ident, counts in totals.items():
+            if len(counts) != 1 or min(counts) < 1:
+                other_errors += 1
+                continue
+            received = sum(key == ident for key, _ in pages | failures)
+            other_errors += max(0, min(counts) - received)
+        return len(pages) + attachments + images, len(failures) + other_errors
     return (sum("WeChat Work message sent successfully" in line for line in records) + attachments + images,
             sum(bool(re.search(r"WeChat Work (?:returned error|request failed|message send failed)", line))
                 for line in records) + other_errors)
@@ -184,6 +213,11 @@ def business_outcome(text, outcome, wechat_required):
     if totals and (int(totals[-1][1]) or not int(totals[-1][0])):
         return "partial_or_failed"
     accepted, errors = delivery_counts(text)
+    if wechat_required and "Trading report delivery expected" in text:
+        if ("Trading WeChat report result=incomplete" in text or not
+                ("Trading WeChat report result=accepted" in text or
+                 re.search(r"WeChat Work stock batch finished batch_id=\w+ status=accepted", text))):
+            return "delivery_unconfirmed"
     if errors or (wechat_required and not accepted):
         return "delivery_unconfirmed"
     # A green Python exit with no result/notification is not a delivered report.
@@ -335,7 +369,8 @@ def main(argv=None):
         write_summary(summarize_analysis_log(text, outcome))
         if context["reason"] == "manual":
             return 0  # Preserve existing manual behavior and diagnostic summary.
-        status = ("missed_start_window" if context["action"] == "alert" else
+        status = ("previous_attempt_incomplete" if context["reason"] == "previous_attempt_incomplete" else
+                  "missed_start_window" if context["action"] == "alert" else
                   business_outcome(text, outcome, os.environ.get("WECHAT_REQUIRED") == "true"))
         alert = context["action"] == "alert" or status not in {"completed", "market_closed"}
         if alert and context["action"] != "alert":

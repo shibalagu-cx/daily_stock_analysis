@@ -46,6 +46,7 @@ def _make_realtime_quote(
     **overrides,
 ) -> UnifiedRealtimeQuote:
     overrides.setdefault("quote_date", "2026-11-27")
+    overrides.setdefault("provider_timestamp", "2026-11-27T10:00:00+00:00")
     return UnifiedRealtimeQuote(
         code="600519",
         name="贵州茅台",
@@ -304,6 +305,7 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
         }
         quote = UnifiedRealtimeQuote(
             quote_date=today.isoformat(),
+            provider_timestamp=mock_now.return_value.isoformat(),
             code="688691",
             name="灿芯股份",
             source=RealtimeSource.TENCENT,
@@ -626,11 +628,10 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
                 market_phase_context=phase,
             )
 
-        self.assertEqual(enhanced["yesterday"]["date"], "2026-11-12")
-        self.assertEqual(enhanced["price_change_ratio"], -0.12)
-        self.assertIsNone(enhanced["volume_change_ratio"])
-        self.assertEqual(enhanced["volume_comparison_basis"], "intraday_partial")
-        self.assertEqual(enhanced["today"]["pct_chg"], -0.12)
+        # A history date alone carries no intraday provider time.
+        self.assertEqual(enhanced["yesterday"], self._kr_005930_context()["yesterday"])
+        self.assertNotIn("price_change_ratio", enhanced)
+        self.assertNotIn("volume_change_ratio", enhanced)
 
     def test_yfinance_recomputes_derived_indicators_after_history_override(self) -> None:
         ticker = MagicMock()
@@ -774,10 +775,12 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             ("2026-11-13-not-a-timestamp", False),
             ("2026-11-12T15:30:00+09:00", False),
             ("2026-11-14T15:30:00+09:00", False),
-            ("2026-11-13", True),
-            (date(2026, 11, 13), True),
-            (datetime(2026, 11, 13, 1, tzinfo=timezone.utc), True),
-            ("2026-11-12T23:30:00Z", True),
+            ("2026-11-13", False),
+            (date(2026, 11, 13), False),
+            (datetime(2026, 11, 13, 1, tzinfo=timezone.utc), False),
+            ("2026-11-12T23:30:00Z", False),
+            ("2026-11-13T05:27:00Z", True),
+            (now, True),
         ]
         for timestamp, shifts in cases:
             with self.subTest(timestamp=timestamp), \

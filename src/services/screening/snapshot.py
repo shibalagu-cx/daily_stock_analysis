@@ -13,7 +13,7 @@ import os
 import random
 import threading
 import time
-from datetime import date, datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -101,6 +101,9 @@ def fetch_snapshot_with_fallback(
             continue
         try:
             df = fetch_cn_snapshot(source)
+            if df.attrs.get("stale"):
+                errors.append(f"{source}: stale snapshot")
+                continue
             if not df.empty:
                 missing = _missing_required_columns(df, required)
                 if missing:
@@ -648,7 +651,7 @@ def _fetch_tushare() -> pd.DataFrame:
     )
     daily_basic = pro.daily_basic(
         trade_date=trade_date,
-        fields="ts_code,turnover_rate,volume_ratio,pe,pb,total_mv,circ_mv",
+        fields="ts_code,trade_date,turnover_rate,volume_ratio,pe,pb,total_mv,circ_mv",
     )
     stock_basic = pro.stock_basic(
         exchange="",
@@ -687,7 +690,9 @@ def _resolve_tushare_trade_date(pro) -> str:
     if explicit:
         return explicit
 
-    end = date.today()
+    from src.core.trading_calendar import get_market_now
+    now = get_market_now("cn")
+    end = now.date() - timedelta(days=int(now.hour < 15))
     start = end - timedelta(days=30)
     calendar = pro.trade_cal(
         exchange="",
@@ -698,7 +703,13 @@ def _resolve_tushare_trade_date(pro) -> str:
     )
     if calendar is None or calendar.empty or "cal_date" not in calendar.columns:
         raise RuntimeError("tushare trade_cal returned no open trading days")
-    return str(calendar["cal_date"].max())
+    days = calendar["cal_date"].astype(str)
+    valid = days.str.fullmatch(r"[0-9]{8}") & days.le(end.strftime("%Y%m%d"))
+    if "is_open" in calendar:
+        valid &= pd.to_numeric(calendar["is_open"], errors="coerce").eq(1)
+    if not valid.any():
+        raise RuntimeError("No completed Tushare session")
+    return days[valid].max()
 
 
 def _prepare_tushare_snapshot(
@@ -707,7 +718,10 @@ def _prepare_tushare_snapshot(
     stock_basic: pd.DataFrame | None,
 ) -> pd.DataFrame:
     """Join and unit-normalize Tushare tables into the common snapshot schema."""
-    merged = daily.merge(daily_basic, on="ts_code", how="left")
+    keys = ["ts_code"]
+    if "trade_date" in daily and "trade_date" in daily_basic:
+        keys.append("trade_date")
+    merged = daily.merge(daily_basic, on=keys, how="left")
     if stock_basic is not None and not stock_basic.empty:
         merged = merged.merge(stock_basic, on="ts_code", how="left")
     if "symbol" not in merged.columns:

@@ -31,7 +31,7 @@ English | [简体中文](../README.md) | [繁體中文](README_CHT.md)
 
 </div>
 
-This branch includes an opt-in [daily trading workflow](analysis-quality.md#自选股交易卡与每日荐股): watchlist execution plans, up to five Shanghai/Shenzhen main-board or ChiNext candidates with a sub-CNY-10 preference, internal news analysis and a short market digest.
+This branch includes an opt-in [daily trading workflow](analysis-quality.md#自选股交易卡与每日荐股): watchlist execution plans, up to five Shanghai/Shenzhen main-board or ChiNext candidates with a sub-CNY-10 preference, internal news analysis and a short market digest. Cards show conditional entry, stop, profit target and exit guidance. Screening requires a dated market snapshot. Up to two replacements may be analyzed if initial picks fail review, with at most five published. Scheduled WeChat delivery checks require all pages and a complete stock batch.
 
 > [!TIP]
 > 🔎 **Need stock ideas?** Open-source [AlphaSift](https://github.com/ZhuLinsen/alphasift): daily picks + strategy tracking → [**Today's picks (no install)**](https://alphasift.zhulinsen.tech/?lang=en&utm_source=dsa_readme)

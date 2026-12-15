@@ -230,3 +230,13 @@ def test_news_dedup_keeps_source_date_and_article_link():
     result = service._deduplicate_news_response(response, max_results=5)
     assert result.results == [original]
     assert all(value in original.to_text() for value in (original.source, original.published_date, original.url))
+
+
+@pytest.mark.parametrize("mutation", [{"provider_timestamp": None},
+    {"provider_timestamp": "2026-11-27T09:30:00"}, {"quality_verification": {"status": "unverified"}}])
+def test_realtime_bars_exclude_unproven_quotes(mutation):
+    pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+    pipeline.config = SimpleNamespace(enable_realtime_technical_indicators=True)
+    frame = pd.DataFrame([{"date": date(2026, 11, 26), "close": 100}])
+    with patch("src.core.pipeline.get_market_now", return_value=NOW), patch("src.core.pipeline.is_market_open", return_value=True):
+        assert pipeline._augment_historical_with_realtime(frame, quote(**mutation), "600519") is frame
