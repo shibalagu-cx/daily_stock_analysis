@@ -612,3 +612,111 @@ def test_price_slippage_is_distinct_from_gross_ratio():
         ideal_buy="6.43元", stop_loss="6.40元", take_profit="6.53元")
     preview = render_trading_report([sample])
     assert "3.33（未扣费）" in preview and "买卖各滑点1分后 1.60" in preview
+
+
+def test_t_plus_one_is_not_a_one_yuan_stop():
+    from src.utils.sniper_points import extract_sniper_points
+    sample = result("300296")
+    sample.dashboard["battle_plan"]["sniper_points"].update(
+        ideal_buy="4.95元：仅在多头排列成立、缩量回踩企稳且资金流确认后考虑买入。",
+        stop_loss="4.93元：入场后有效跌破则退出，实际执行受T+1及流动性约束。",
+        take_profit="5.04元：触及当日高点压力且上攻量能不足时分批止盈。")
+    assert extract_sniper_points(sample)["stop_loss"] == 4.93
+    assert not validate_sniper_price_sanity(sample, emit_log=False)
+    assert "4.50（未扣费）" in render_trading_report([sample])
+
+
+def test_negated_target_and_slippage_grade():
+    from src.utils.sniper_points import extract_sniper_points
+    sample = result("603077")
+    raw = sample.dashboard["battle_plan"]["sniper_points"]
+    raw.update(ideal_buy="1.88元", stop_loss="1.85元",
+               take_profit="暂不设目标价：已知近端压力为1.92元，但缺少ATR20及前高数据；有效突破前不预设上方目标。")
+    assert extract_sniper_points(sample)["take_profit"] is None
+    assert "保守计划盈亏比" not in render_trading_report([sample])
+    raw["take_profit"] = "1.92元"
+    assert "0.40" in render_trading_report([sample])
+    assert recommendation_grade(sample)[0] == "C"
+
+
+def test_typed_price_veto_and_trigger():
+    from src.utils.sniper_points import extract_sniper_points
+    sample = result()
+    battle = sample.dashboard["battle_plan"]
+    battle["sniper_prices"] = dict(ideal_buy=8, stop_loss=7.6, take_profit=8.8, secondary_buy=None)
+    battle["sniper_points"]["stop_loss"] = "T+1可卖时执行"
+    assert "7.6元 T+1" in render_trading_report([sample])
+    battle["sniper_points"]["take_profit"] = "9.9元止盈"
+    assert extract_sniper_points(sample)["take_profit"] is None
+    battle["sniper_points"]["take_profit"] = "暂无目标价，关注8.8元压力"
+    assert extract_sniper_points(sample)["take_profit"] is None
+    battle["sniper_prices"]["stop_loss"] = None
+    assert extract_sniper_points(sample)["stop_loss"] is None
+
+
+def test_parallel_sina_preserves_order_and_rejects_page_gaps(monkeypatch):
+    from src.services.screening import snapshot
+    pages = {1: list(range(100)), 2: list(range(100, 200)), 3: [200]}
+    def response(url, params, **kwargs):
+        answer = Mock()
+        answer.json.return_value = [{"code": str(i), "trade": 8} for i in pages.get(params["page"], [])]
+        return answer
+    monkeypatch.setattr(snapshot.requests, "get", response)
+    assert snapshot._fetch_sina()["code"].tolist() == list(map(str, range(201)))
+    pages[2] = []
+    with pytest.raises(RuntimeError, match="gap"):
+        snapshot._fetch_sina()
+
+
+def test_previous_close_only_for_postclose_discovery(monkeypatch):
+    from datetime import datetime, date
+    from src.services import daily_recommendations as daily
+    from src.services.screening import snapshot
+    import sys
+    pro = Mock()
+    pro.daily.side_effect = [pd.DataFrame(), pd.DataFrame([dict(
+        ts_code="600001.SH", trade_date="20261214", close=8, pct_chg=1, amount=300000)])]
+    pro.daily_basic.return_value = pd.DataFrame([dict(
+        ts_code="600001.SH", trade_date="20261214", turnover_rate=3, volume_ratio=1.5,
+        pe=15, pb=1.5, total_mv=1000000, circ_mv=800000)])
+    pro.stock_basic.return_value = pd.DataFrame([dict(ts_code="600001.SH", symbol="600001", name="样本")])
+    monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(pro_api=lambda _: pro))
+    monkeypatch.setenv("TUSHARE_TOKEN", "offline")
+    monkeypatch.delenv("TUSHARE_TRADE_DATE", raising=False)
+    monkeypatch.setattr(snapshot, "_configure_tushare_client", lambda *a, **k: None)
+    monkeypatch.setattr(daily, "_selection_date", lambda: "20261215")
+    monkeypatch.setattr(daily, "_live_date", lambda completed: completed)
+    monkeypatch.setattr(daily, "get_market_now", lambda _: datetime(2026, 12, 15, 15, 15))
+    monkeypatch.setattr(daily, "previous_session", lambda day: date(2026, 12, 14))
+    info = prepare_daily_selection(Config(stock_list=[], tushare_token="offline"), [])
+    candidate = info["candidates"]["600001"]
+    assert candidate["trade_date"] == "20261214" and candidate["expected_session"] == "20261215"
+    assert pro.daily.call_count == 2 and not pro.trade_cal.called
+    assert "初筛日 20261214" in candidate["reasons"]
+    sample = result()
+    sample.dashboard["quote_validation"].update(quote_date="2026-12-14")
+    assert "本轮未完成" in render_trading_report([sample], selection=info)
+    sample.dashboard["quote_validation"].update(quote_date="2026-12-15", source="sina", backup_source="sina")
+    assert "本轮未完成" in render_trading_report([sample], selection=info)
+    sample.dashboard["quote_validation"].update(backup_source="tencent")
+    assert "通过复核 1/5" in render_trading_report([sample], selection=info)
+    bars = pd.DataFrame({"date": pd.bdate_range(end="2026-12-14", periods=21),
+                         "high": 8.12, "low": 8.01, "close": 8.05})
+    rules = daily.swing_constraints(bars, date(2026, 12, 15))
+    assert rules["as_of"] == "2026-12-14" and rules["atr20"] == pytest.approx(.11)
+    monkeypatch.setattr(daily, "previous_session", lambda day: date(2026, 12, 13))
+    assert "atr20" not in daily.swing_constraints(bars, date(2026, 12, 15))
+
+
+def test_calendar_throttling_is_cached_by_day():
+    from datetime import datetime
+    from data_provider.tushare_fetcher import TushareFetcher
+    fetcher = object.__new__(TushareFetcher)
+    fetcher._api = Mock()
+    fetcher.is_api_denied = Mock(return_value=False)
+    fetcher._get_china_now = Mock(return_value=datetime(2026, 12, 15))
+    fetcher.date_list = None
+    fetcher._call_api_with_rate_limit = Mock(side_effect=Exception("您访问接口(trade_cal)频率超限(1次/小时)"))
+    for day in ("20261215", "20261215", "20261216"):
+        assert fetcher._get_trade_dates(day) == []
+    assert fetcher._call_api_with_rate_limit.call_count == 2

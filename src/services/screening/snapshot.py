@@ -481,12 +481,10 @@ def _fetch_sina() -> pd.DataFrame:
     sources.
     """
     url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
-    page = 1
     # Sina caps this endpoint at 100 rows. Use the cap to reduce full-market
     # pagination round trips without changing the response contract.
     page_size = 100
-    all_items = []
-    while True:
+    def fetch_page(page):
         resp = requests.get(
             url,
             params={
@@ -508,15 +506,35 @@ def _fetch_sina() -> pd.DataFrame:
         items = resp.json()
         if not isinstance(items, list):
             raise RuntimeError("sina snapshot returned malformed data")
-        if not items:
-            break
-        all_items.extend(items)
-        if len(items) < page_size:
-            break
-        page += 1
+        return items
+
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic
+    deadline = monotonic() + (_snapshot_call_timeout_seconds() or float("inf"))
+    all_items = fetch_page(1)
+    if len(all_items) == page_size:
+        # Keep page order and discard the entire snapshot on any missing page.
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for first in range(2, 122, 3):
+                if monotonic() >= deadline:
+                    raise TimeoutError("Sina pagination deadline reached")
+                pages = list(pool.map(fetch_page, range(first, first + 3)))
+                for index, items in enumerate(pages):
+                    all_items.extend(items)
+                    if len(items) < page_size:
+                        if any(pages[index + 1:]):
+                            raise RuntimeError("Sina pagination gap")
+                        break
+                else:
+                    continue
+                break
+            else:
+                raise RuntimeError("Sina pagination did not terminate")
     if not all_items:
         raise RuntimeError("sina returned empty data")
     df = pd.DataFrame(all_items)
+    if "code" not in df or df["code"].duplicated().any():
+        raise RuntimeError("Sina snapshot has missing or overlapping page identities")
     for col in ("mktcap", "nmc"):
         if col in df.columns:
             # Sina exposes market caps in ten-thousand yuan; normalize to yuan.
@@ -627,7 +645,15 @@ def _float_env(name: str, default: float) -> float:
     return float(value) if value else float(default)
 
 
-def _fetch_tushare() -> pd.DataFrame:
+def fetch_selection_tushare(completed, previous, required):
+    """Only candidate discovery may nominate from one earlier completed session."""
+    frame = _call_snapshot_wrapper(lambda: _fetch_tushare(completed, previous), source="tushare")
+    if frame.empty or _missing_required_columns(frame, required):
+        raise ValueError("Daily screening snapshot lacks required columns")
+    return frame
+
+
+def _fetch_tushare(completed=None, previous=None) -> pd.DataFrame:
     """Fetch latest available A-share snapshot via Tushare Pro.
 
     Tushare is not a real-time source here. It is used as a resilient fallback
@@ -644,27 +670,40 @@ def _fetch_tushare() -> pd.DataFrame:
 
     pro = ts.pro_api(token)
     _configure_tushare_client(pro, token=token)
-    trade_date = _resolve_tushare_trade_date(pro)
-    daily = pro.daily(
-        trade_date=trade_date,
-        fields="ts_code,trade_date,close,pct_chg,amount",
-    )
-    daily_basic = pro.daily_basic(
-        trade_date=trade_date,
-        fields="ts_code,trade_date,turnover_rate,volume_ratio,pe,pb,total_mv,circ_mv",
-    )
-    stock_basic = pro.stock_basic(
-        exchange="",
-        list_status="L",
-        fields="ts_code,symbol,name,industry",
-    )
+    explicit = os.getenv("TUSHARE_TRADE_DATE", "").strip()
+    dates = [explicit or completed or _resolve_tushare_trade_date(pro)]
+    if previous and completed and not explicit and previous < completed:
+        dates.append(previous)
+    for day in dates:
+        daily = pro.daily(trade_date=day, fields="ts_code,trade_date,close,pct_chg,amount")
+        daily_basic = None
+        if daily is not None and not daily.empty:
+            daily_basic = pro.daily_basic(
+                trade_date=day, fields="ts_code,trade_date,turnover_rate,volume_ratio,pe,pb,total_mv,circ_mv",
+            )
+            if daily_basic is not None and not daily_basic.empty:
+                break
+        logger.warning("Tushare screening daily or valuation unavailable session=%s", day)
+    trade_date = day
 
     if daily is None or daily.empty:
         raise RuntimeError(f"tushare daily returned empty data for {trade_date}")
     if daily_basic is None or daily_basic.empty:
         raise RuntimeError(f"tushare daily_basic returned empty data for {trade_date}")
 
-    return _prepare_tushare_snapshot(daily, daily_basic, stock_basic)
+    if completed:
+        for table in (daily, daily_basic):
+            if "trade_date" not in table or not table["trade_date"].astype(str).eq(trade_date).all():
+                raise ValueError("Snapshot date missing or stale")
+    stock_basic = pro.stock_basic(
+        exchange="",
+        list_status="L",
+        fields="ts_code,symbol,name,industry",
+    )
+    frame = _prepare_tushare_snapshot(daily, daily_basic, stock_basic)
+    if completed and not explicit and trade_date == previous:
+        frame.attrs["prior_session"] = previous
+    return frame
 
 
 def _configure_tushare_client(pro: object, *, token: str) -> None:

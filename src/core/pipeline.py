@@ -1603,6 +1603,10 @@ class StockAnalysisPipeline:
         if getattr(self.config, "trading_mode", False) is True:
             enhanced["trading_objective"] = {
                 "holding_period": "5-10 trading sessions, approximately 1-2 weeks",
+                "price_schema": "Add dashboard.battle_plan.sniper_prices with keys ideal_buy, secondary_buy, "
+                                "stop_loss, take_profit. Each value is a JSON number or null, never a string. "
+                                "Keep sniper_points for matching display text. No target means null, even if "
+                                "resistance is known. Do not infer a target just to compute reward/risk.",
                 "instructions": "Provide conditional entries, stop-loss, profit targets and invalidation conditions using supplied verified prices. Keep the canonical dashboard JSON schema. News is internal evidence. Keep each plan field to one concise price and trigger sentence. No headlines, links, citations or news text in decision or plan fields. Do not infer investor intent or invent missing data.",
             }
         return enhanced

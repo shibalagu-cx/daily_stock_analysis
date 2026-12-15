@@ -18,7 +18,7 @@ from src.core.trading_calendar import get_market_now, infer_market_phase, resolv
 from src.services.screening.filter import apply_hard_filters
 from src.services.screening.normalize import normalize_code
 from src.services.screening.scorer import compute_screen_scores
-from src.services.screening.snapshot import fetch_snapshot_with_fallback
+from src.services.screening.snapshot import fetch_snapshot_with_fallback, fetch_selection_tushare
 from src.services.screening.source_guard import call_with_timeout
 from src.services.screening.strategy import load_all_strategies
 
@@ -56,6 +56,10 @@ def _selection_date():
     return day.strftime("%Y%m%d")
 
 
+def previous_session(day):
+    return resolve_historical_daily_bar_date("cn", day, "premarket")
+
+
 def swing_constraints(bars, completed):
     """Use only completed OHLC bars; no invented ATR when history has gaps."""
     rules = {"tick_cny": 0.01, "min_stop_ticks": 2, "min_target_ticks": 3,
@@ -68,8 +72,16 @@ def swing_constraints(bars, completed):
     if dates.isna().all():
         return rules
     frame = bars.assign(day=dates).loc[dates <= completed].sort_values("day").tail(21)
-    if len(frame) < 21 or frame.day.duplicated().any() or frame.day.iloc[-1] != completed:
+    if len(frame) < 21 or frame.day.duplicated().any():
+        logger.info("ATR20 unavailable expected=%s rows=%s duplicate=%s", completed, len(frame), frame.day.duplicated().any())
         return rules
+    latest = frame.day.iloc[-1]
+    if latest != completed:
+        now = get_market_now("cn")
+        if completed != now.date() or now.hour < 15 or latest != previous_session(completed):
+            logger.info("ATR20 unavailable stale history latest=%s expected=%s", latest, completed)
+            return rules
+        logger.info("ATR20 using prior close latest=%s pending=%s", latest, completed)
     prices = frame[["high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
     if not (prices.apply(lambda col: col.map(_positive)).all().all()
             and prices.close.between(prices.low, prices.high).all()):
@@ -79,7 +91,8 @@ def swing_constraints(bars, completed):
     if pct and pct > 0:
         rules.update(atr20=round(float(prices.close.iloc[-1]) * pct / 100, 6),
                      high20=float(prices.high.tail(20).max()), low20=float(prices.low.tail(20).min()),
-                     as_of=completed.isoformat())
+                     as_of=latest.isoformat())
+        logger.info("Swing constraints as_of=%s ATR20=%s", latest, rules["atr20"])
     return rules
 
 
@@ -140,11 +153,14 @@ def rank_daily_candidates(snapshot, *, count=5, preferred_price=10.0, expected_d
     strategy = load_all_strategies(Path(__file__).parent / "screening" / "strategies")["balanced_alpha"]
     profile = replace(strategy.screening, hard_filters=replace(strategy.screening.hard_filters,
                       price_min=0.01, price_max=None, pe_ttm_min=0.01, pb_min=0.01))
+    logger.info("Screening universe rows=%d eligible=%d session=%s", len(snapshot), len(frame), expected_date)
     frame = apply_hard_filters(frame, profile.hard_filters)
+    logger.info("Screening hard filters passed=%d", len(frame))
     if frame.empty:
         return {}
     frame = compute_screen_scores(frame, profile)
     frame = frame.loc[frame["screen_score"].ge(60)].copy()
+    logger.info("Screening score threshold passed=%d", len(frame))
     frame["preferred"] = pd.to_numeric(frame["price"], errors="coerce").le(preferred_price)
     frame = frame.sort_values(["preferred", "screen_score", "code"], ascending=[False, False, True])
     selected = {}
@@ -188,8 +204,18 @@ def prepare_daily_selection(config, watch_codes, *, snapshot_loader=None):
                 date = completed if source == "tushare" else live
                 stage = "fetch"
                 try:
-                    snapshot = loader([source], required_columns=required, fallback_snapshot_path=None,
-                                      cache_ttl_seconds=0, market="cn")
+                    prior = None
+                    if source == "tushare" and snapshot_loader is None:
+                        now = get_market_now("cn")
+                        if now.hour >= 15 and now.strftime("%Y%m%d") == completed:
+                            prior_day = previous_session(now.date())
+                            prior = prior_day.strftime("%Y%m%d") if prior_day else None
+                        snapshot = fetch_selection_tushare(completed, prior, required)
+                        if prior and snapshot.attrs.get("prior_session") == prior:
+                            date = prior
+                    else:
+                        snapshot = loader([source], required_columns=required, fallback_snapshot_path=None,
+                                          cache_ttl_seconds=0, market="cn")
                     stage = "date_or_eligibility"
                     provisional = (source == "sina" and not snapshot.attrs.get("trade_date")
                                    and not any(key in snapshot for key in _DATE_KEYS))
@@ -202,6 +228,8 @@ def prepare_daily_selection(config, watch_codes, *, snapshot_loader=None):
                         continue
                     for item in [*candidates.values(), *reserves.values()]:
                         item["expected_session"] = live
+                        if date != live:
+                            item["reasons"].insert(0, f"初筛日 {date}")
                         if provisional:
                             item["needs_confirmation"] = True
                             item["reasons"] = ["初筛快照无日期，仅作候选，价格经双源复核"]

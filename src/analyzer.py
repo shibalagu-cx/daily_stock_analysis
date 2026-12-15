@@ -1276,7 +1276,9 @@ def validate_sniper_price_sanity(
                 price_references[key] = value
                 break
 
-    raw_points = _extract_raw_sniper_points(result)
+    from src.utils.sniper_points import plan_values
+    original_points = _extract_raw_sniper_points(result)
+    raw_points = plan_values(original_points, battle)
     ideal_buy = _extract_sniper_price_only(raw_points.get("ideal_buy"), price_references)
     secondary_buy = _extract_sniper_price_only(raw_points.get("secondary_buy"), price_references)
     stop_loss = _extract_sniper_price_only(raw_points.get("stop_loss"), price_references)
@@ -1315,19 +1317,19 @@ def validate_sniper_price_sanity(
 
     rules = (ctx.get("trading_objective") or {}).get("swing_rules")
     too_tight = False
-    if rules and final_action not in {"sell", "reduce"} and stop_loss and take_profit:
+    if rules and final_action not in {"sell", "reduce"} and stop_loss:
         atr = _extract_positive_finite_float(rules.get("atr20")) or 0
         for entry in (ideal_buy, secondary_buy):
-            if entry and stop_loss < entry < take_profit:
+            if entry and stop_loss < entry and (take_profit is None or entry < take_profit):
                 if entry - stop_loss + 1e-9 < max(0.02, atr / 2):
                     warnings.append("stop_inside_noise")
                     too_tight = True
-                if take_profit - entry + 1e-9 < max(0.03, atr):
+                if take_profit and take_profit - entry + 1e-9 < max(0.03, atr):
                     warnings.append("target_inside_noise")
                     too_tight = True
 
     # Check ordered downside conditions, resolving MA references from actual data.
-    for text in raw_points.values():
+    for text in original_points.values():
         if not isinstance(text, str):
             continue
         moves = list(re.finditer(r"(?:跌破|失守|break(?:s|ing)?\s+below)\s*(MA\d+|\d+(?:\.\d+)?)", text, re.I))
@@ -1371,10 +1373,12 @@ def validate_sniper_price_sanity(
                             else "止损或止盈空间过窄，暂不提供交易价位。")
         if isinstance(dash, dict):
             sanity = dash["data_perspective"]["price_sanity"]
-            sanity.update(suppressed=True, raw_sniper_points=deepcopy(raw_points), public_notice=warning_text)
+            sanity.update(suppressed=True, raw_sniper_points=deepcopy(original_points), public_notice=warning_text)
             if not isinstance(dash.get("battle_plan"), dict):
                 dash["battle_plan"] = {}
             dash["battle_plan"]["sniper_points"] = {}
+            if "sniper_prices" in dash["battle_plan"]:
+                sanity["raw_sniper_prices"] = dash["battle_plan"].pop("sniper_prices")
             english = normalize_report_language(getattr(result, "report_language", "zh")) != "zh"
             notice = ("The conditional price plan conflicts; withhold entry/stop/target levels pending review."
                       if english else "条件交易计划存在点位冲突，买入、止损和目标位待复核，暂不据此操作。")

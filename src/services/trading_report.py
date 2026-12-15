@@ -54,6 +54,8 @@ def _plan_prices(result):
     bare = r"^\s*([0-9]+(?:\.[0-9]+)?)\s*[-—–~～至]\s*([0-9]+(?:\.[0-9]+)?)\s*$"
     for key in ("ideal_buy", "stop_loss", "take_profit"):
         text = str(raw.get(key) or "")
+        if values.get(key) is None or isinstance(battle.get("sniper_prices"), dict):
+            continue
         match = re.search(pattern, text) or re.search(bare, text)
         if match:
             edges = [float(value) for value in match.groups()]
@@ -86,12 +88,14 @@ def _session_confirmed(result, candidate):
     day = quality.get("quote_date") or quality.get("session_date")
     if quality.get("status") != "verified" or str(day).replace("-", "") != expected:
         return False
+    primary, backup = quality.get("source"), quality.get("backup_source")
+    if not primary or not backup or primary == backup:
+        return False
     if not candidate.get("needs_confirmation"):
         return True
-    primary, backup = quality.get("source"), quality.get("backup_source")
     price = _number(getattr(result, "current_price", None))
     base = _number(candidate.get("snapshot_price"))
-    return bool(primary and backup and primary != backup and price and base and base > 0
+    return bool(price and base and base > 0
                 and abs(price - base) <= 0.01 * base + 1e-9)
 
 
@@ -115,6 +119,9 @@ def recommendation_grade(result):
     ratio = (target - entry) / (entry - stop)
     if ratio < 1.0 and not math.isclose(ratio, 1.0, rel_tol=1e-9):
         return "C", "预期收益与止损空间不匹配"
+    if (re.fullmatch(r"[036]\d{5}", str(result.code))
+            and target - entry - 0.02 + 1e-9 < entry - stop + 0.02):
+        return "C", "买卖各滑点一分后盈亏比不足一"
     action = str(getattr(result, "action", None) or getattr(result, "decision_type", "hold"))
     trend = _mapping(_mapping(dash.get("data_perspective")).get("trend_status"))
     if action in {"sell", "reduce"} or trend.get("is_bullish") is False:
@@ -178,6 +185,8 @@ def _card(result, *, recommendation=None):
             if key == "ideal_buy" and (exit_only or getattr(result, "action", None) in {"sell", "reduce"}):
                 continue
             condition = _trade_text(points.get(key))
+            if isinstance(battle.get("sniper_prices"), dict) and not re.search(r"\d\s*元", condition):
+                condition = f"{value:g}元 " + condition
             if key == "ideal_buy" and price and entry > price and "回踩" in condition and "突破" not in condition:
                 condition = "先站上该价，再等回踩确认。" + condition
             lines.append(f"{label}｜{condition or f'{value:g}元（条件待核）'}")
@@ -186,6 +195,11 @@ def _card(result, *, recommendation=None):
             _mapping(battle.get("position_strategy")).get("risk_control"))
         if exit_rule and exit_rule not in (conclusion, _trade_text(points.get("stop_loss"))):
             lines.append("持仓｜" + exit_rule)
+    elif (verified and not risk and not partial and not sanity.get("suppressed")
+          and entry and stop and 0 < stop < entry and target is None):
+        lines.extend([f"🎯 观察价｜{entry:g}元（计划不完整，仅供复核）",
+                      f"🛑 条件止损｜{stop:g}元（原交易条件成立后适用）",
+                      "🏁 止盈｜暂无明确目标，暂不计算盈亏比。"])
     else:
         reason = ("上市或交易状态风险待核" if risk else "报告关键字段缺失" if partial else
                   "重要行情未通过核验" if not verified else "点位冲突，交易计划待复核" if sanity.get("suppressed")

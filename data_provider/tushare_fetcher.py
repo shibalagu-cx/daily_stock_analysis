@@ -373,6 +373,7 @@ class TushareFetcher(BaseFetcher):
         self._call_count = 0  # 当前分钟内的调用次数
         self._minute_start: Optional[float] = None  # 当前计数周期开始时间
         self._api: Optional[object] = None  # Tushare API 实例
+        self._calendar_lock = threading.Lock()
         self.date_list: Optional[List[str]] = None  # 交易日列表缓存（倒序，最新日期在前）
         self._date_list_end: Optional[str] = None  # 缓存对应的截止日期，用于跨日刷新
         self._denied_apis: Dict[str, Tuple[float, str]] = {}
@@ -632,7 +633,11 @@ class TushareFetcher(BaseFetcher):
         return datetime.now(ZoneInfo("Asia/Shanghai"))
 
     def _get_trade_dates(self, end_date: Optional[str] = None) -> List[str]:
-        """按自然日刷新交易日历缓存，避免服务跨日后继续复用旧日历。"""
+        """Serialize calendar refreshes across workers sharing this fetcher."""
+        with self.__dict__.setdefault("_calendar_lock", threading.Lock()):
+            return self._load_trade_dates(end_date)
+
+    def _load_trade_dates(self, end_date: Optional[str]) -> List[str]:
         if self._api is None or self.is_api_denied("trade_cal"):
             return []
 
@@ -651,6 +656,13 @@ class TushareFetcher(BaseFetcher):
                 end_date=requested_end_date,
             )
         except TusharePermissionError:
+            return []
+        except Exception as exc:
+            if not is_tushare_rate_limit_error(exc):
+                raise
+            logger.warning("Tushare trade_cal throttled; suppress repeated requests for this session")
+            self.date_list = []
+            self._date_list_end = requested_end_date
             return []
 
         if df_cal is None or not hasattr(df_cal, "empty") or isinstance(df_cal, pd.DataFrame) is False:
