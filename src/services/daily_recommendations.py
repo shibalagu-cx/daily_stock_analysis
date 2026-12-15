@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.core.trading_calendar import get_market_now, resolve_historical_daily_bar_date
+from src.core.trading_calendar import get_market_now, infer_market_phase, resolve_historical_daily_bar_date
 from src.services.screening.filter import apply_hard_filters
 from src.services.screening.normalize import normalize_code
 from src.services.screening.scorer import compute_screen_scores
@@ -33,6 +33,19 @@ def _positive(value):
         return False
 
 
+_DATE_KEYS = ("trade_date", "交易日期", "最新交易日", "日期", "quote_date")
+
+
+def _live_date(completed):
+    now = get_market_now("cn")
+    phase = infer_market_phase("cn", current_time=now)
+    if phase.name == "UNKNOWN":
+        raise ValueError("Cannot establish CN market phase")
+    if phase.name in {"INTRADAY", "LUNCH_BREAK", "CLOSING_AUCTION"}:
+        return now.strftime("%Y%m%d")
+    return completed
+
+
 def _selection_date():
     now = get_market_now("cn")
     phase = "premarket" if now.hour < 15 else "postmarket"
@@ -41,6 +54,33 @@ def _selection_date():
     if day is None:
         raise ValueError("Cannot establish completed CN trading session")
     return day.strftime("%Y%m%d")
+
+
+def swing_constraints(bars, completed):
+    """Use only completed OHLC bars; no invented ATR when history has gaps."""
+    rules = {"tick_cny": 0.01, "min_stop_ticks": 2, "min_target_ticks": 3,
+             "rule": "Use evidence only. Stop distance >= max(2 ticks, 0.5 ATR20); "
+                     "target distance >= max(3 ticks, ATR20) when available. "
+                     "Above spot, require breakout before retest. Withhold unsupported levels."}
+    if completed is None or not {"date", "high", "low", "close"}.issubset(bars):
+        return rules
+    dates = pd.to_datetime(bars["date"].astype(str), errors="coerce").dt.date
+    if dates.isna().all():
+        return rules
+    frame = bars.assign(day=dates).loc[dates <= completed].sort_values("day").tail(21)
+    if len(frame) < 21 or frame.day.duplicated().any() or frame.day.iloc[-1] != completed:
+        return rules
+    prices = frame[["high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
+    if not (prices.apply(lambda col: col.map(_positive)).all().all()
+            and prices.close.between(prices.low, prices.high).all()):
+        return rules
+    from src.services.screening.daily import _atr_20_pct
+    pct = _atr_20_pct(prices)
+    if pct and pct > 0:
+        rules.update(atr20=round(float(prices.close.iloc[-1]) * pct / 100, 6),
+                     high20=float(prices.high.tail(20).max()), low20=float(prices.low.tail(20).min()),
+                     as_of=completed.isoformat())
+    return rules
 
 
 def _stock_code(value):
@@ -87,7 +127,7 @@ def rank_daily_candidates(snapshot, *, count=5, preferred_price=10.0, expected_d
     if snapshot.attrs.get("stale"):
         raise ValueError("Daily screening refuses a stale fallback snapshot")
     frame = eligible_universe(snapshot)
-    date_key = next((key for key in ("trade_date", "交易日期", "最新交易日", "日期", "quote_date") if key in snapshot), None)
+    date_key = next((key for key in _DATE_KEYS if key in snapshot), None)
     if expected_date or date_key or snapshot.attrs.get("trade_date"):
         expected_date = expected_date or _selection_date()
         if date_key:
@@ -140,21 +180,41 @@ def prepare_daily_selection(config, watch_codes, *, snapshot_loader=None):
     try:
         loader = snapshot_loader or fetch_snapshot_with_fallback
         def discover():
-            date = _selection_date()
+            completed = _selection_date()
+            live = _live_date(completed)
             sources = (["tushare"] if config.tushare_token else []) + ["efinance", "sina", "akshare_em"]
             required = ["code", "name", "price", "amount", "pe_ratio", "pb_ratio", "total_mv", "change_pct"]
             for source in sources:
+                date = completed if source == "tushare" else live
+                stage = "fetch"
                 try:
                     snapshot = loader([source], required_columns=required, fallback_snapshot_path=None,
                                       cache_ttl_seconds=0, market="cn")
+                    stage = "date_or_eligibility"
+                    provisional = (source == "sina" and not snapshot.attrs.get("trade_date")
+                                   and not any(key in snapshot for key in _DATE_KEYS))
                     reserves = {}
                     candidates = rank_daily_candidates(
-                        snapshot, count=count, expected_date=date, reserves=reserves,
+                        snapshot, count=count, expected_date=None if provisional else date, reserves=reserves,
                         preferred_price=config.daily_recommendation_preferred_price)
+                    if provisional and not candidates:
+                        logger.warning("Undated Sina shortlist empty, trying dated fallback")
+                        continue
+                    for item in [*candidates.values(), *reserves.values()]:
+                        item["expected_session"] = live
+                        if provisional:
+                            item["needs_confirmation"] = True
+                            item["reasons"] = ["初筛快照无日期，仅作候选，价格经双源复核"]
+                    logger.info("Screening source=%s rows=%s completed=%s expected=%s provisional=%s",
+                                source, len(snapshot), completed, live, provisional)
                     return candidates, reserves
-                except (ValueError, RuntimeError, KeyError, TimeoutError) as exc:
-                    logger.warning("Rejecting screening source=%s session=%s reason=%s",
-                                   source, date, type(exc).__name__)
+                except Exception as exc:
+                    reason = str(exc) if str(exc) in {
+                        "Daily screening refuses a stale fallback snapshot", "No eligible rows for completed session",
+                        "Snapshot date missing or stale", "Daily screening snapshot lacks required columns",
+                    } else type(exc).__name__
+                    logger.warning("Rejecting screening source=%s session=%s stage=%s reason=%s",
+                                   source, date, stage, reason)
             raise ValueError("No complete, dated screening source")
         result["candidates"], result["reserves"] = call_with_timeout(discover, timeout_sec=90, label="daily candidate discovery")
         logger.info("Daily candidate discovery completed candidates=%s requested=%s", len(result["candidates"]), count)

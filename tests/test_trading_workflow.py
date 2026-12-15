@@ -418,6 +418,7 @@ def test_live_discovery_rejects_wrong_date_and_incomplete_source_then_uses_backu
     monkeypatch.setattr(snapshot, "_record_source_failure", Mock())
     monkeypatch.setattr(snapshot, "_source_disabled_reason", lambda _: None)
     monkeypatch.setattr(daily, "_selection_date", lambda: "20261210")
+    monkeypatch.setattr(daily, "_live_date", lambda completed: completed)
     info = prepare_daily_selection(Config(stock_list=[]), [])
     assert list(info["candidates"]) == ["300001"] and fetch.call_count == 3
 
@@ -498,3 +499,116 @@ def test_exit_only_plan_preserves_exit_prices_without_suggesting_a_new_entry():
     text = render_trading_report([sample])
     assert "减仓" in text and "🎯 买入" not in text and "7.6元" in text and "8.8元" in text
     assert recommendation_grade(sample)[0] == "C"
+
+
+def test_intraday_provisional_sina_needs_independent_current_prices(monkeypatch):
+    from datetime import datetime
+    from src.services import daily_recommendations as daily
+    from src.services.trading_report import candidate_qualified
+    from src.core.trading_calendar import MarketPhase
+    monkeypatch.setattr(daily, "get_market_now", lambda _: datetime(2026, 12, 15, 10, 38))
+    monkeypatch.setattr(daily, "infer_market_phase", lambda *a, **k: MarketPhase.INTRADAY)
+    monkeypatch.setattr(daily, "_selection_date", lambda: "20261214")
+    def loader(sources, **kwargs):
+        if sources == ["sina"]:
+            return pd.DataFrame([row()]).drop(columns=["volume_ratio"])
+        return pd.DataFrame([row(trade_date="20261214")])
+    info = prepare_daily_selection(Config(stock_list=[], tushare_token=None), [], snapshot_loader=loader)
+    sample = result(current_price=8.01)
+    candidate = info["candidates"][sample.code]
+    assert candidate["trade_date"] is None and candidate["expected_session"] == "20261215"
+    assert "本轮未完成" in render_trading_report([sample], selection=info)
+    quality = sample.dashboard["quote_validation"]
+    quality.update(quote_date="2026-12-15", source="sina", backup_source="sina")
+    assert not candidate_qualified(sample, candidate)
+    quality.update(backup_source="tencent")
+    assert candidate_qualified(sample, candidate)
+    assert "通过复核 1/5" in render_trading_report([sample], selection=info)
+    sample.current_price = 8.30
+    assert not candidate_qualified(sample, candidate)
+
+
+def test_failed_discovery_is_not_zero_picks():
+    failed = render_trading_report([result()], selection={"unavailable": True, "requested": 5})
+    assert "筛选数据暂不可用" in failed and "0/5" not in failed and "不凑数" not in failed
+    assert "0/5" in render_trading_report([result()], selection={"requested": 5})
+
+
+def test_empty_trade_cal_uses_completed_local_session(monkeypatch):
+    from datetime import datetime, date
+    from src.core import trading_calendar
+    from src.services.screening.snapshot import _resolve_tushare_trade_date
+    monkeypatch.delenv("TUSHARE_TRADE_DATE", raising=False)
+    monkeypatch.setattr(trading_calendar, "get_market_now", lambda _: datetime(2026, 12, 15, 10))
+    pro = Mock()
+    pro.trade_cal.return_value = pd.DataFrame()
+    monkeypatch.setattr(trading_calendar, "resolve_historical_daily_bar_date", lambda *a: date(2026, 12, 14))
+    assert _resolve_tushare_trade_date(pro) == "20261214"
+    monkeypatch.setattr(trading_calendar, "resolve_historical_daily_bar_date", lambda *a: None)
+    with pytest.raises(RuntimeError):
+        _resolve_tushare_trade_date(pro)
+
+
+def test_swing_guard_excludes_partial_bar_and_rejects_noise():
+    from src.services.daily_recommendations import swing_constraints
+    days = pd.bdate_range("2026-11-16", periods=22)
+    bars = pd.DataFrame({"date": days, "high": 6.55, "low": 6.41, "close": 6.5})
+    bars.loc[21, "high"] = 30
+    rules = swing_constraints(bars.iloc[::-1], days[20].date())
+    assert rules["atr20"] == pytest.approx(.14) and rules["high20"] == 6.55
+    assert "atr20" not in swing_constraints(bars.iloc[2:], days[20].date())
+    for entry, stop, target in [(6.43, 6.40, 6.53), (1.88, 1.87, 1.90)]:
+        sample = result()
+        sample.dashboard["battle_plan"]["sniper_points"].update(
+            ideal_buy=entry, stop_loss=stop, take_profit=target)
+        context = {"trading_objective": {"swing_rules": rules if entry > 2 else {"tick_cny": .01}}}
+        assert "stop_inside_noise" in validate_sniper_price_sanity(sample, context, emit_log=False)
+        assert "空间过窄" in render_trading_report([sample]) and recommendation_grade(sample)[0] == "C"
+
+
+def test_above_spot_pullback_and_verified_market_digest():
+    sample = result(current_price=7.99)
+    sample.dashboard["battle_plan"]["sniper_points"]["ideal_buy"] = "8元回踩确认"
+    assert "先站上" in render_trading_report([sample])
+    raw = "盘中观察 · 数据未验证\n一、盘面总览\n已核验指数行情 2026-12-15｜上证指数 +0.12%｜创业板指 -1.00%\n二、指数结构\n新闻"
+    text = compact_market_report(raw)
+    assert "+0.12%" in text and "不完整" in text and "新闻" not in text
+
+
+@pytest.mark.parametrize("budget,verified,expected_calls,fail", [
+    (True, True, 2, False), (False, True, 1, False), (True, False, 1, False), (True, True, 2, True)
+])
+def test_conflict_reuses_one_integrity_retry(monkeypatch, budget, verified, expected_calls, fail):
+    from src.analyzer import GeminiAnalyzer, _AllModelsFailedError
+    model = Mock(spec=GeminiAnalyzer)
+    model._get_runtime_config.return_value = Config(gemini_request_delay=0, report_integrity_retry=2)
+    model._get_skill_prompt_sections.return_value = ("", "", True)
+    model._resolve_generation_backend_config.return_value = ("litellm", None)
+    model.get_generation_backend_config_error.return_value = None
+    model._format_prompt.return_value = "offline"
+    response = ("{}", "offline", {})
+    model._call_litellm.side_effect = [response, _AllModelsFailedError("offline") if fail else response]
+    model._check_content_integrity.return_value = (True, [])
+    model._build_market_snapshot.return_value = {}
+    first = result()
+    first.dashboard["battle_plan"]["sniper_points"]["secondary_buy"] = "7.5元"
+    model._parse_response.side_effect = [first, result()]
+    monkeypatch.setattr("src.analyzer._integrity_retry_has_budget", lambda: budget)
+    context = {"code": first.code, "stock_name": first.name, "trading_objective": {"holding_period": "5-10"},
+               "quote_validation": {"status": "verified" if verified else "unverified"}}
+    output = GeminiAnalyzer.analyze(model, context)
+    assert model._call_litellm.call_count == expected_calls
+    if expected_calls == 2:
+        assert "stop_loss_above_secondary_buy" in model._call_litellm.call_args.args[0]
+        if fail:
+            assert output.success and output.dashboard["data_perspective"]["price_sanity"]["suppressed"]
+        else:
+            assert not validate_sniper_price_sanity(output, context, emit_log=False)
+
+
+def test_price_slippage_is_distinct_from_gross_ratio():
+    sample = result()
+    sample.dashboard["battle_plan"]["sniper_points"].update(
+        ideal_buy="6.43元", stop_loss="6.40元", take_profit="6.53元")
+    preview = render_trading_report([sample])
+    assert "3.33（未扣费）" in preview and "买卖各滑点1分后 1.60" in preview

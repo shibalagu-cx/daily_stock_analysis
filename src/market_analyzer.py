@@ -819,9 +819,10 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 overview.statistics_verification = stats.get('quality_verification')
 
                 logger.info(
-                    "[Market] %s action=get_market_stats status=success up=%s down=%s flat=%s "
+                    "[Market] %s action=get_market_stats status=%s up=%s down=%s flat=%s "
                     "limit_up=%s limit_down=%s amount=%s(100M)",
                     self._log_context(),
+                    (overview.statistics_verification or {}).get("status", "unverified"),
                     overview.up_count,
                     overview.down_count,
                     overview.flat_count,
@@ -2887,6 +2888,10 @@ Market conditions can change quickly. The data above is for reference only and d
             rows.append((f"Verified index observations for {target}: {rising} up, {falling} down, {flat} flat. These are index-level facts, not market-wide breadth."
                          if english else f"参考交易日 {target} 的已核验指数：{rising} 涨、{falling} 跌、{flat} 平。该计数仅描述所列指数，不代表全市场个股涨跌家数。"))
             if changes:
+                brief = [f"{idx.name} {idx.change_pct:+.2f}%" for idx in changes
+                         if idx.name in {"上证指数", "深证成指", "创业板指"}]
+                if not english and brief:
+                    rows.append(f"已核验指数行情 {target}｜" + "｜".join(brief))
                 strongest, weakest = max(changes, key=lambda item: item.change_pct), min(changes, key=lambda item: item.change_pct)
                 rows.append((f"Relative index performance: {strongest.name} {strongest.change_pct:+.2f}% versus {weakest.name} {weakest.change_pct:+.2f}%. No market-wide liquidity or fund-flow conclusion follows from this ranking."
                              if english else f"指数相对表现：{strongest.name} {strongest.change_pct:+.2f}% 相对较强，{weakest.name} {weakest.change_pct:+.2f}% 相对较弱；该比较不推断全市场量能、资金流入流出或板块主线。"))

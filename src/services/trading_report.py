@@ -78,6 +78,27 @@ def _trade_text(value):
         r"检索|舆情|消息面|据悉|据.{0,8}披露|财联社|东方财富|证券之星|今日头条", s, re.I))
 
 
+def _session_confirmed(result, candidate):
+    expected = candidate.get("expected_session")
+    if not expected:
+        return not candidate.get("needs_confirmation")
+    quality = _quality(result)
+    day = quality.get("quote_date") or quality.get("session_date")
+    if quality.get("status") != "verified" or str(day).replace("-", "") != expected:
+        return False
+    if not candidate.get("needs_confirmation"):
+        return True
+    primary, backup = quality.get("source"), quality.get("backup_source")
+    price = _number(getattr(result, "current_price", None))
+    base = _number(candidate.get("snapshot_price"))
+    return bool(primary and backup and primary != backup and price and base and base > 0
+                and abs(price - base) <= 0.01 * base + 1e-9)
+
+
+def candidate_qualified(result, candidate):
+    return _session_confirmed(result, candidate) and recommendation_grade(result)[0] in {"A", "B"}
+
+
 def recommendation_grade(result):
     """Grades measure evidence/entry readiness, never a probability of returns."""
     dash = _mapping(getattr(result, "dashboard", None))
@@ -141,7 +162,10 @@ def _card(result, *, recommendation=None):
     if verified and price is not None and price > 0:
         header.append(f"参考价 {price:.2f}元")
     if plan_usable and valid and getattr(result, "action", None) not in {"sell", "reduce"}:
-        header.append(f"保守计划盈亏比：{(target-entry)/(entry-stop):.2f}")
+        header.append(f"保守计划盈亏比：{(target-entry)/(entry-stop):.2f}（未扣费）")
+        if 0 < entry - stop <= 0.05 + 1e-9 and re.fullmatch(r"[036]\d{5}", code):
+            stressed = max(0, target - entry - 0.02) / (entry - stop + 0.02)
+            header.append(f"买卖各滑点1分后 {stressed:.2f}")
     if header:
         lines.append("｜".join(header))
     if plan_usable:
@@ -154,6 +178,8 @@ def _card(result, *, recommendation=None):
             if key == "ideal_buy" and (exit_only or getattr(result, "action", None) in {"sell", "reduce"}):
                 continue
             condition = _trade_text(points.get(key))
+            if key == "ideal_buy" and price and entry > price and "回踩" in condition and "突破" not in condition:
+                condition = "先站上该价，再等回踩确认。" + condition
             lines.append(f"{label}｜{condition or f'{value:g}元（条件待核）'}")
         position = _mapping(core.get("position_advice"))
         exit_rule = _trade_text(position.get("has_position")) or _trade_text(
@@ -164,6 +190,8 @@ def _card(result, *, recommendation=None):
         reason = ("上市或交易状态风险待核" if risk else "报告关键字段缺失" if partial else
                   "重要行情未通过核验" if not verified else "点位冲突，交易计划待复核" if sanity.get("suppressed")
                   else "交易计划不完整或点位冲突")
+        if sanity.get("suppressed") and not sanity.get("inverted") and verified and not risk and not partial:
+            reason = "止损或止盈空间过窄，未通过波段复核"
         lines.append(f"⚠️ {reason}，暂不提供交易价位。")
     if recommendation:
         reasons = [_trade_text(r).rstrip("。") for r in recommendation.get("reasons", [])]
@@ -213,7 +241,10 @@ def render_trading_report(results, *, report_date=None, selection=None):
     failures = format_analysis_failures(results, "zh")
     if failures:
         lines.extend([failures, ""])
-    qualified = [r for r in results if candidates.get(r.code) and recommendation_grade(r)[0] in {"A", "B"}]
+    unavailable = selection.get("unavailable") or (bool(candidates) and not any(
+        r.code in candidates and _session_confirmed(r, candidates[r.code]) for r in results))
+    qualified = [r for r in results if not unavailable and candidates.get(r.code)
+                 and candidate_qualified(r, candidates[r.code])]
     qualified.sort(key=lambda r: (recommendation_grade(r)[0], candidates[r.code].get("rank", 0)))
     selected = qualified[:max(1, min(5, selection.get("requested", 5)))]
     selected_codes = {r.code for r in selected}
@@ -223,7 +254,10 @@ def render_trading_report(results, *, report_date=None, selection=None):
             lines.extend([_card(result, recommendation=candidate if result.code in selected_codes else None), "\n---\n"])
     if not any(r.code in watch_codes for r in results):
         lines.append("本次没有已完成的自选股研判。")
-    if selection:
+    if unavailable:
+        reason = "全市场筛选数据暂不可用" if selection.get("unavailable") else "候选行情未通过交易日及价格复核"
+        lines.extend(["## 🔎 每日荐股｜本轮未完成", reason + "，自选股独立分析。"])
+    elif selection:
         preferred = selection.get("preferred_max_price", 10)
         lines.extend([f"## 🔎 每日荐股｜通过复核 {len(selected)}/{selection.get('requested', 5)} 只", "",
                       f"{preferred:g}元内优先 · 1—2周",
@@ -237,8 +271,6 @@ def render_trading_report(results, *, report_date=None, selection=None):
             if result.code in watch_codes:
                 continue
             lines.extend([_card(result, recommendation=candidates[result.code]), "\n---\n"])
-        if selection.get("unavailable"):
-            lines.append("全市场筛选数据暂不可用；自选股分析独立完成。")
     lines.append(f"生成时间：{get_market_now('cn'):%Y-%m-%d %H:%M CST}")
     return "\n".join(lines)
 
@@ -252,6 +284,10 @@ def compact_market_report(content):
     text = strip_hidden_markdown_metadata(content)
     heading = next((line.lstrip("# ") for line in text.splitlines() if line.strip()), "大盘简报")
     if re.search(r"数据未验证|暂不提供市场评分|重要市场行情尚未|关键市场宽度.*不完整", text):
+        brief = next((line for line in text.splitlines() if re.fullmatch(
+            r"已核验指数行情 [0-9-]{10}(?:｜(?:上证指数|深证成指|创业板指) [+-]\d+\.\d{2}%){1,3}", line)), "")
+        if brief:
+            return f"📈 {brief}。市场统计不完整，暂不评分或建议仓位。"
         return f"📈 {heading}\n指数或市场宽度数据不完整，本次仅保留中性观察；不据此给出市场评分和仓位建议。"
     overview = re.split(r"一、盘面总览|一[、.]\s*市场[^\n]*", text, maxsplit=1)[-1]
     overview = re.split(r"\n(?:二、|## )", overview, maxsplit=1)[0]

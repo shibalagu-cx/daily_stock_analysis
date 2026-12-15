@@ -694,15 +694,25 @@ def _resolve_tushare_trade_date(pro) -> str:
     now = get_market_now("cn")
     end = now.date() - timedelta(days=int(now.hour < 15))
     start = end - timedelta(days=30)
-    calendar = pro.trade_cal(
-        exchange="",
-        start_date=start.strftime("%Y%m%d"),
-        end_date=end.strftime("%Y%m%d"),
-        is_open="1",
-        fields="cal_date,is_open",
-    )
-    if calendar is None or calendar.empty or "cal_date" not in calendar.columns:
-        raise RuntimeError("tushare trade_cal returned no open trading days")
+    try:
+        calendar = pro.trade_cal(
+            exchange="",
+            start_date=start.strftime("%Y%m%d"),
+            end_date=end.strftime("%Y%m%d"),
+            is_open="1",
+            fields="cal_date,is_open",
+        )
+        if calendar is None or calendar.empty or "cal_date" not in calendar.columns:
+            raise RuntimeError("tushare trade_cal returned no open trading days")
+    except Exception as exc:
+        from src.core.trading_calendar import resolve_historical_daily_bar_date
+        phase = "premarket" if now.hour < 15 else "postmarket"
+        local = (resolve_historical_daily_bar_date("cn", now.date(), phase)
+                 or resolve_historical_daily_bar_date("cn", now.date(), "non_trading"))
+        if not local or local > end:
+            raise RuntimeError("Cannot resolve completed CN session") from exc
+        logger.warning("Tushare calendar unavailable (%s), using local session %s", type(exc).__name__, local)
+        return local.strftime("%Y%m%d")
     days = calendar["cal_date"].astype(str)
     valid = days.str.fullmatch(r"[0-9]{8}") & days.le(end.strftime("%Y%m%d"))
     if "is_open" in calendar:

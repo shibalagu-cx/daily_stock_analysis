@@ -920,6 +920,10 @@ class StockAnalysisPipeline:
 
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
+            swing_rules = None
+            if market == "cn" and getattr(self.config, "trading_mode", False) is True:
+                from src.services.daily_recommendations import swing_constraints
+                swing_rules = swing_constraints(pd.DataFrame(), None)
             try:
                 from src.services.history_loader import get_frozen_target_date
                 _mkt = get_market_for_stock(normalize_stock_code(code))
@@ -929,6 +933,11 @@ class StockAnalysisPipeline:
                 historical_bars = self.db.get_data_range(code, start_date, end_date)
                 if historical_bars:
                     df = pd.DataFrame([bar.to_dict() for bar in historical_bars])
+                    if swing_rules:
+                        try:
+                            swing_rules = swing_constraints(df, daily_market_target_date)
+                        except (ValueError, TypeError, OverflowError) as exc:
+                            logger.warning("Swing history rejected type=%s", type(exc).__name__)
                     # Issue #234: Augment with realtime for intraday MA calculation
                     if self.config.enable_realtime_quote and realtime_quote:
                         df = self._augment_historical_with_realtime(
@@ -954,6 +963,7 @@ class StockAnalysisPipeline:
                     chip_data,
                     fundamental_context,
                     trend_result,
+                    swing_rules=swing_rules,
                     market_phase_context=market_phase_context_dict,
                     market_phase_summary=market_phase_summary,
                     daily_market_context=daily_market_context,
@@ -1087,6 +1097,8 @@ class StockAnalysisPipeline:
                 portfolio_context=portfolio_context,
             )
             enhanced_context["market_phase_context"] = market_phase_context_dict
+            if swing_rules and enhanced_context.get("trading_objective"):
+                enhanced_context["trading_objective"]["swing_rules"] = swing_rules
             self._attach_daily_market_context(
                 enhanced_context,
                 daily_market_context,
@@ -1851,6 +1863,7 @@ class StockAnalysisPipeline:
         fundamental_context: Optional[Dict[str, Any]] = None,
         trend_result: Optional[TrendAnalysisResult] = None,
         *,
+        swing_rules: Optional[Dict[str, Any]] = None,
         market_phase_context: Optional[Dict[str, Any]] = None,
         market_phase_summary: Optional[Dict[str, Any]] = None,
         daily_market_context: Optional[DailyMarketContext] = None,
@@ -1894,6 +1907,8 @@ class StockAnalysisPipeline:
                 "fundamental_context": fundamental_context,
                 "data_integrity_policy": "Never invent missing financial data; null/None/N/A means unavailable, not zero. No high-confidence scores or position sizing without verified quotes.",
             }
+            if swing_rules:
+                initial_context["trading_objective"] = {"swing_rules": swing_rules}
             if isinstance(portfolio_context, dict):
                 initial_context["portfolio_context"] = dict(portfolio_context)
             if self.analysis_skills is not None:
@@ -4224,12 +4239,12 @@ class StockAnalysisPipeline:
                 # Only fill actual gaps after all first-pass grades are known.
                 # Do not add a second wave if a stock worker already timed out.
                 if not pending and reserve and not any(r["reason"] == "timeout" for r in self._last_run_failures):
-                    from src.services.trading_report import recommendation_grade
+                    from src.services.trading_report import candidate_qualified
                     from src.services.stock_list_parser import parse_analysis_target
                     from src.services.screening.normalize import normalize_code
                     candidates = selection["candidates"]
                     known = {normalize_code(c) for c in stock_codes}
-                    passed = sum(r.code in candidates and recommendation_grade(r)[0] in {"A", "B"} for r in results)
+                    passed = sum(r.code in candidates and candidate_qualified(r, candidates[r.code]) for r in results)
                     missing = max(0, selection["requested"] - passed)
                     for code in [c for c in reserve if c not in known][:min(missing, 2)]:
                         candidates[code] = reserve[code]
