@@ -1272,6 +1272,42 @@ class TushareFetcher(BaseFetcher):
 
         return None
 
+    capital_flow_markets = {"cn"}
+
+    def get_capital_flow(self, stock_code: str) -> Optional[dict]:
+        """Dated fallback for large and extra-large order net purchases, in CNY."""
+        import math
+        from src.core.trading_calendar import infer_market_phase, resolve_historical_daily_bar_date
+        if self._api is None or self.is_api_denied("moneyflow"):
+            return None
+        now = self._get_china_now()
+        phase = infer_market_phase("cn", current_time=now).value
+        if phase not in {"premarket", "postmarket", "non_trading"}:
+            return None
+        day = resolve_historical_daily_bar_date("cn", now.date(), phase)
+        if not day:
+            return None
+        key = day.strftime("%Y%m%d")
+        code = self._convert_stock_code(stock_code)
+        amounts = ["buy_lg_amount", "sell_lg_amount", "buy_elg_amount", "sell_elg_amount"]
+        df = self._call_api_with_rate_limit("moneyflow", ts_code=code, trade_date=key,
+                                            fields=",".join(["ts_code", "trade_date", *amounts]))
+        if not isinstance(df, pd.DataFrame) or len(df) != 1:
+            return None
+        row = df.iloc[0]
+        if str(row.get("ts_code")) != code or str(row.get("trade_date")) != key:
+            return None
+        try:
+            values = [float(row.get(col)) for col in amounts]
+        except (ValueError, TypeError):
+            return None
+        if not all(math.isfinite(v) and v >= 0 for v in values) or not any(values):
+            return None
+        buy, sell, large_buy, large_sell = values
+        return {"stock_flow": {"main_net_inflow": (buy - sell + large_buy - large_sell) * 10000,
+                               "trade_date": day.isoformat()},
+                "source_chain": ["tushare:moneyflow:large_and_extra_large"]}
+
     def get_market_stats(self, *, allow_cache: bool = True, session_date: Optional[str] = None) -> Optional[dict]:
         """
         获取市场涨跌统计 (Tushare Pro)
@@ -1296,7 +1332,7 @@ class TushareFetcher(BaseFetcher):
                 return None
 
             if (session_date or "").replace("-", "") == current_date or current_date in trade_dates:
-                if current_clock < '09:30' or current_clock > '16:30':
+                if current_clock < '09:30' or current_clock >= '15:00':
                     use_realtime = False
                 else:
                     use_realtime = True
@@ -1327,7 +1363,7 @@ class TushareFetcher(BaseFetcher):
                 else:
                     if current_clock < '09:30': 
                         last_date = self._pick_trade_date(trade_dates, use_today=False)  # 拿取前一天的数据
-                    else:  # 即 '> 16:30'                  
+                    else:  # Completed session
                         last_date = self._pick_trade_date(trade_dates, use_today=True)  # 拿取当天的数据
 
                 if last_date is None or self.is_api_denied("daily") or self.is_api_denied("stock_basic"):

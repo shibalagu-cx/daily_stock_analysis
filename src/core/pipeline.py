@@ -165,6 +165,11 @@ class _DaemonThreadStockExecutor:
             self._dispatch_locked()
         return future
 
+    def free_slots(self) -> int:
+        with self._condition:
+            self._condition.wait_for(lambda: len(self._occupied) < self._max_workers, timeout=0.5)
+            return max(0, self._max_workers - len(self._occupied))
+
     def wait_for_results(self, pending: set[Future]) -> set[Future]:
         """Keep collecting running stocks while bounding any wait for a slot."""
         idle_deadline = None
@@ -1098,7 +1103,17 @@ class StockAnalysisPipeline:
             )
             enhanced_context["market_phase_context"] = market_phase_context_dict
             if swing_rules and enhanced_context.get("trading_objective"):
-                enhanced_context["trading_objective"]["swing_rules"] = swing_rules
+                objective = enhanced_context["trading_objective"]
+                objective["swing_rules"] = swing_rules
+                selection = getattr(self, "_trading_selection", None) or {}
+                if code in selection.get("candidates", {}) and code not in selection.get("watch_codes", []):
+                    objective["candidate_review"] = True
+                    objective["review_format"] = (
+                        "Keep required JSON fields, no repeated evidence. One short sentence per field. "
+                        "Include a concise volume trigger, one material risk and a catalyst assessment "
+                        "only if supported by company-specific evidence. No articles, links or headlines. "
+                        "Use null for unsupported prices; explain the missing condition in core_conclusion."
+                    )
             self._attach_daily_market_context(
                 enhanced_context,
                 daily_market_context,
@@ -4104,6 +4119,7 @@ class StockAnalysisPipeline:
 
         # 冻结本轮运行的统一参考时间，避免跨市场收盘边界时同批股票使用不同目标交易日。
         resume_reference_time = current_time or datetime.now(timezone.utc)
+        replacement_deadline = time.monotonic() + 20 * 60
         
         per_stock_timeout = max(
             0,
@@ -4240,9 +4256,9 @@ class StockAnalysisPipeline:
                             self._last_run_failures.append({"code": code, "reason": "unavailable"})
 
 
-                # Only fill actual gaps after all first-pass grades are known.
-                # Do not add a second wave if a stock worker already timed out.
-                if not pending and reserve and not any(r["reason"] == "timeout" for r in self._last_run_failures):
+                # Only start another wave when a full timeout fits and a slot is free.
+                # A cancelled worker still draining counts against the global limit.
+                if not pending and reserve:
                     from src.services.trading_report import candidate_qualified
                     from src.services.stock_list_parser import parse_analysis_target
                     from src.services.screening.normalize import normalize_code
@@ -4250,11 +4266,15 @@ class StockAnalysisPipeline:
                     known = {normalize_code(c) for c in stock_codes}
                     passed = sum(r.code in candidates and candidate_qualified(r, candidates[r.code]) for r in results)
                     missing = max(0, selection["requested"] - passed)
-                    for code in [c for c in reserve if c not in known][:min(missing, 2)]:
-                        candidates[code] = reserve[code]
-                        stock_codes.append(code)
-                        pending.add(submit_stock(code, parse_analysis_target(code)))
-                    reserve.clear()
+                    slots = executor.free_slots() if isinstance(executor, _DaemonThreadStockExecutor) else 0
+                    remaining = replacement_deadline - time.monotonic()
+                    if missing and slots and 0 < per_stock_timeout <= remaining:
+                        for code in [c for c in reserve if normalize_code(c) not in known][:min(missing, slots)]:
+                            candidates[code] = reserve.pop(code)
+                            stock_codes.append(code)
+                            pending.add(submit_stock(code, parse_analysis_target(code)))
+                    logger.info("Candidate reserve qualified=%d queued=%d slots=%d remaining_seconds=%.1f",
+                                passed, len(pending), slots, remaining)
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
             self._batch_market_contexts = {}
@@ -4262,7 +4282,11 @@ class StockAnalysisPipeline:
         if not dry_run:
             known = {r.code for r in results} | {r["code"] for r in self._last_run_failures}
             if isinstance(selection, dict):
+                from src.services.trading_report import candidate_review
                 for result in results:
+                    if result.code in selection.get("candidates", {}):
+                        grade, reason = candidate_review(result, selection["candidates"][result.code])
+                        logger.info("Candidate review stock=%s grade=%s reason=%s", result.code, grade, reason)
                     if not isinstance(result.dashboard, dict):
                         result.dashboard = {}
                     result.dashboard["trading_selection"] = selection

@@ -1316,17 +1316,20 @@ def validate_sniper_price_sanity(
                 warnings.append("reward_risk_below_1")
 
     rules = (ctx.get("trading_objective") or {}).get("swing_rules")
-    too_tight = False
+    outside_swing_range = False
     if rules and final_action not in {"sell", "reduce"} and stop_loss:
         atr = _extract_positive_finite_float(rules.get("atr20")) or 0
         for entry in (ideal_buy, secondary_buy):
             if entry and stop_loss < entry and (take_profit is None or entry < take_profit):
+                if entry - stop_loss > min(0.08 * entry, 2 * atr if atr else math.inf) + 1e-9:
+                    warnings.append("stop_too_wide")
+                    outside_swing_range = True
                 if entry - stop_loss + 1e-9 < max(0.02, atr / 2):
                     warnings.append("stop_inside_noise")
-                    too_tight = True
+                    outside_swing_range = True
                 if take_profit and take_profit - entry + 1e-9 < max(0.03, atr):
                     warnings.append("target_inside_noise")
-                    too_tight = True
+                    outside_swing_range = True
 
     # Check ordered downside conditions, resolving MA references from actual data.
     for text in original_points.values():
@@ -1344,13 +1347,13 @@ def validate_sniper_price_sanity(
                 warnings.append("reversed_downside_conditions")
                 inverted = True
     warnings = list(dict.fromkeys(warnings))
-    if (inverted or too_tight) and dash is None:
+    if (inverted or outside_swing_range) and dash is None:
         result.dashboard = {}
         dash = result.dashboard
 
     if isinstance(dash, dict):
         dp_target = dash.get("data_perspective")
-        if dp_target is None or isinstance(dp_target, dict) or inverted or too_tight:
+        if dp_target is None or isinstance(dp_target, dict) or inverted or outside_swing_range:
             if not isinstance(dp_target, dict):
                 dp_target = {}
                 dash["data_perspective"] = dp_target
@@ -1365,12 +1368,16 @@ def validate_sniper_price_sanity(
                 "take_profit": take_profit,
             }
 
-    if inverted or too_tight:
+    if inverted or outside_swing_range:
         warning_text = _build_sniper_inverted_warning(getattr(result, "report_language", "zh"))
         if not inverted:
             warning_text = ("Price distances too narrow for the swing plan."
                             if normalize_report_language(getattr(result, "report_language", "zh")) != "zh"
                             else "止损或止盈空间过窄，暂不提供交易价位。")
+        if not inverted and "stop_too_wide" in warnings:
+            warning_text = ("Stop distance exceeds swing risk limit."
+                            if normalize_report_language(getattr(result, "report_language", "zh")) != "zh"
+                            else "止损距离过宽，暂不提供交易价位。")
         if isinstance(dash, dict):
             sanity = dash["data_perspective"]["price_sanity"]
             sanity.update(suppressed=True, raw_sniper_points=deepcopy(original_points), public_notice=warning_text)
@@ -4662,6 +4669,10 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             # 使用 litellm 调用（支持完整性校验重试）
             current_prompt = prompt
             retry_count = 0
+            candidate_review = (context.get("trading_objective") or {}).get("candidate_review") is True
+            if candidate_review:
+                generation_config["timeout"] = 150
+                generation_config["max_output_tokens"] = 4608
             max_retries = config.report_integrity_retry if config.report_integrity_enabled else 0
             guarded_plan = None
 
@@ -4728,7 +4739,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 normalize_intraday_volume_claims(result, context)
 
                 if (context.get("trading_objective") and (context.get("quote_validation") or {}).get("status") == "verified"
-                        and retry_count == 0 and max_retries > 0 and _integrity_retry_has_budget()):
+                        and not candidate_review and retry_count == 0 and max_retries > 0 and _integrity_retry_has_budget()):
                     from copy import deepcopy
                     checked = deepcopy(result)
                     issues = validate_sniper_price_sanity(checked, context, emit_log=False)

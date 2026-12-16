@@ -720,3 +720,129 @@ def test_calendar_throttling_is_cached_by_day():
     for day in ("20261215", "20261215", "20261216"):
         assert fetcher._get_trade_dates(day) == []
     assert fetcher._call_api_with_rate_limit.call_count == 2
+
+
+def test_timeout_does_not_veto_a_free_reserve_slot():
+    import threading
+    from src.core.pipeline import StockAnalysisPipeline
+    pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+    pipeline.config = Config(trading_mode=True, daily_market_context_enabled=False, per_stock_timeout_seconds=1)
+    pipeline.max_workers = 2
+    pipeline.fetcher_manager = Mock()
+    pipeline.db = Mock()
+    pipeline.notifier = Mock()
+    pipeline._save_local_report = Mock()
+    pipeline._trading_selection = {"watch_codes": ["600001"], "requested": 1,
+        "candidates": {"601398": {"rank": 1}}, "reserves": {"300002": {"rank": 2}}}
+    event = threading.Event()
+    def analyze(code, **kwargs):
+        if code == "601398":
+            event.wait(6)
+        return result(code)
+    pipeline.process_single_stock = analyze
+    try:
+        reports = pipeline.run(stock_codes=["600001", "601398"], send_notification=False)
+        assert {r.code for r in reports} == {"600001", "300002"}
+        assert pipeline._last_run_failures == [{"code": "601398", "reason": "timeout"}]
+        assert "未完成1只" in render_trading_report(reports)
+    finally:
+        event.set()
+
+
+@pytest.mark.parametrize("code,price,entry,target,summary", [
+    ("002249", 6.59, 6.45, 6.90, "多头初成但确认不足，等待回踩，不追买。"),
+    ("002310", 2.17, None, None, "空头排列暂不买，持仓关注2.13元支撑。"),
+])
+def test_partial_watch_card_keeps_observation_without_inventing_trade(code, price, entry, target, summary):
+    sample = result(code, current_price=price)
+    sample.dashboard["core_conclusion"] = {"one_sentence": summary}
+    sample.dashboard["battle_plan"] = {"sniper_prices": {"ideal_buy": entry, "stop_loss": None,
+                                                           "take_profit": target}}
+    card = render_trading_report([sample])
+    assert summary in card and "尚未确认" in card and "止损位" in card
+    assert "保守计划盈亏比" not in card and "🎯 买入" not in card
+    assert ("6.45元" in card) == bool(entry)
+    assert recommendation_grade(sample)[0] == "C"
+    sample.dashboard["quote_validation"]["status"] = "unverified"
+    assert summary not in render_trading_report([sample])
+
+
+def test_reranking_prefers_completed_trends_and_caps_known_industry():
+    from src.services.daily_recommendations import _rerank
+    banks = ["工商银行", "农业银行", "中国银行", "北京银行"]
+    data = [row(str(600000 + i), name=name) for i, name in enumerate(banks)]
+    data.extend(row(str(300000 + i), name="标的", industry="测试行业" if i < 4 else "") for i in range(13))
+    reserves = {}
+    first = rank_daily_candidates(pd.DataFrame(data), reserves=reserves)
+    pool = {**first, **reserves}
+    assert len([p for p in pool.values() if p["name"] in banks]) == 2
+    assert sum(p["industry"] == "测试行业" for p in pool.values()) == 2
+    focus = list(pool)[-1]
+    def load(code, **kwargs):
+        values = [8 + i / 100 for i in range(20)]
+        return pd.DataFrame({"date": pd.bdate_range(end="2026-12-15", periods=20),
+                             "close": values if code == focus else values[::-1]})
+    first, reserves = _rerank(pool, 5, "20261215", load, 2)
+    assert next(iter(first)) == focus and len(reserves) == 4
+
+
+def test_swing_wide_stop_veto_and_slippage_on_wider_plans():
+    sample = result("300296")
+    sample.dashboard["battle_plan"]["sniper_points"].update(
+        ideal_buy="4.95元", stop_loss="4.45元", take_profit="5.45元")
+    assert "买卖各滑点1分后 0.92" in render_trading_report([sample])
+    context = {"trading_objective": {"swing_rules": {"atr20": 0.275}}}
+    assert "stop_too_wide" in validate_sniper_price_sanity(sample, context, emit_log=False)
+    assert "止损距离过宽" in render_trading_report([sample])
+    assert "4.45元" not in render_trading_report([sample])
+
+
+def test_candidate_timeout_is_separate_from_watchlist_and_cash_risk_is_visible():
+    watch, pick = result(), result("601668")
+    watch.dashboard["batch_failures"] = [{"code": "601398", "reason": "timeout"}]
+    pick.fundamental_context = {"earnings": {"data": {"financial_report": {"operating_cash_flow": -45393000000}}}}
+    selection = {"watch_codes": [watch.code], "requested": 5,
+                 "candidates": {"601398": {"rank": 2}, pick.code: {"rank": 1}}}
+    text = render_trading_report([watch, pick], selection=selection)
+    assert "601398" not in text and "未完成1只" in text
+    assert "经营现金净流出" in text and "资金方向未确认" in text and "含超时1只" in text
+    pick.fundamental_context["capital_flow"] = {"data": {"stock_flow": {
+        "trade_date": "2026-12-10", "main_net_inflow": -20000}}}
+    assert "-2.00万元" in render_trading_report([watch, pick], selection=selection)
+    pick.fundamental_context["capital_flow"]["data"]["stock_flow"]["trade_date"] = "2026-12-09"
+    assert "-2.00万元" not in render_trading_report([watch, pick], selection=selection)
+
+
+def test_moneyflow_fallback_rejects_wrong_day_and_converts_units(monkeypatch):
+    from data_provider.tushare_fetcher import TushareFetcher
+    from src.core import trading_calendar as tc
+    from datetime import datetime
+    now = datetime(2026, 12, 15, 16)
+    fetcher = object.__new__(TushareFetcher)
+    fetcher._api = object()
+    fetcher._get_china_now = lambda: now
+    fetcher.is_api_denied = lambda _: False
+    monkeypatch.setattr(tc, "infer_market_phase", lambda *a, **k: tc.MarketPhase.POSTMARKET)
+    monkeypatch.setattr(tc, "resolve_historical_daily_bar_date", lambda *a: now.date())
+    frame = pd.DataFrame([dict(ts_code="601668.SH", trade_date="20261215",
+                               buy_lg_amount=6, sell_lg_amount=2, buy_elg_amount=3, sell_elg_amount=4)])
+    fetcher._call_api_with_rate_limit = Mock(return_value=frame)
+    assert fetcher.get_capital_flow("601668")["stock_flow"]["main_net_inflow"] == 30000
+    frame["trade_date"] = "20261214"
+    assert fetcher.get_capital_flow("601668") is None
+    frame["trade_date"] = "20261215"
+    frame["buy_lg_amount"] = None
+    assert fetcher.get_capital_flow("601668") is None
+
+
+def test_postclose_stats_choose_daily_before_1630():
+    from data_provider.tushare_fetcher import TushareFetcher
+    from datetime import datetime
+    fetcher = object.__new__(TushareFetcher)
+    fetcher._api = object()
+    fetcher._get_china_now = lambda: datetime(2026, 12, 15, 15, 35)
+    fetcher.is_api_denied = lambda _: False
+    fetcher._call_api_with_rate_limit = Mock(return_value=pd.DataFrame())
+    assert fetcher.get_market_stats(session_date="2026-12-15") is None
+    assert fetcher._call_api_with_rate_limit.call_args_list[0].args[0] == "daily"
+    assert fetcher._call_api_with_rate_limit.call_args_list[0].kwargs["trade_date"] == "20261215"

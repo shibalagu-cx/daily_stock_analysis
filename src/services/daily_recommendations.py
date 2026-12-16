@@ -8,6 +8,8 @@ from __future__ import annotations
 from dataclasses import replace
 import logging
 import math
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
 import re
 import unicodedata
 from pathlib import Path
@@ -64,7 +66,8 @@ def swing_constraints(bars, completed):
     """Use only completed OHLC bars; no invented ATR when history has gaps."""
     rules = {"tick_cny": 0.01, "min_stop_ticks": 2, "min_target_ticks": 3,
              "rule": "Use evidence only. Stop distance >= max(2 ticks, 0.5 ATR20); "
-                     "target distance >= max(3 ticks, ATR20) when available. "
+                     "Stop distance <= 8% of entry and <= 2 ATR20 when available. "
+                     "Target distance >= max(3 ticks, ATR20) when available. "
                      "Above spot, require breakout before retest. Withhold unsupported levels."}
     if completed is None or not {"date", "high", "low", "close"}.issubset(bars):
         return rules
@@ -135,6 +138,57 @@ def eligible_universe(snapshot):
     return frame.loc[valid].drop_duplicates("code").copy()
 
 
+def _industry(row):
+    name = str(row["name"]).strip()
+    if name.endswith("银行"):
+        return "银行"
+    industry = str(row.get("industry", "")).strip()
+    return "" if industry.lower() in {"none", "nan", "<na>", "未知", "其他", "-", "--"} else industry
+
+
+def _trend_priority(history, completed):
+    """Rank only complete, same-session close histories. Unknown is neutral."""
+    if not {"date", "close"}.issubset(history) or history.attrs.get("stale"):
+        return 0
+    dates = pd.to_datetime(history["date"].astype(str), errors="coerce").dt.strftime("%Y%m%d")
+    bars = history.assign(day=dates).loc[dates <= completed].sort_values("day").tail(20)
+    if len(bars) < 20 or bars.day.duplicated().any() or bars.day.iloc[-1] != completed:
+        return 0
+    close = pd.to_numeric(bars.close, errors="coerce")
+    if not close.map(_positive).all():
+        return 0
+    fast, mid, slow = (close.tail(n).mean() for n in (5, 10, 20))
+    if close.iloc[-1] > fast * 1.05 or fast < mid < slow:
+        return -1
+    if fast > mid > slow and close.iloc[-1] >= mid:
+        return 2
+    return int(fast > mid and close.iloc[-1] >= slow)
+
+
+def _rerank(pool, count, completed, loader, seconds):
+    priority = {}
+    if loader and seconds > 0 and pool:
+        executor = ThreadPoolExecutor(max_workers=3)
+        try:
+            jobs = {executor.submit(loader, code, source="tencent", lookback_days=45, retries=0): code for code in pool}
+            done, _ = wait(jobs, timeout=seconds)
+            for future in done:
+                try:
+                    priority[jobs[future]] = _trend_priority(future.result(), completed)
+                except Exception as exc:
+                    logger.info("Candidate history unavailable stock=%s type=%s", jobs[future], type(exc).__name__)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+    ordered = sorted(pool, key=lambda code: (-priority.get(code, 0), pool[code]["above_preferred_price"],
+                                             pool[code]["rank"]))
+    logger.info("Candidate trend review pool=%d history_responses=%d bullish=%d",
+                len(pool), len(priority), sum(x == 2 for x in priority.values()))
+    for rank, code in enumerate(ordered, 1):
+        pool[code]["rank"] = rank
+    return ({code: pool[code] for code in ordered[:count]},
+            {code: pool[code] for code in ordered[count:count + 4]})
+
+
 def rank_daily_candidates(snapshot, *, count=5, preferred_price=10.0, expected_date=None, reserves=None):
     """Apply existing balanced filters/factors, then the user's price preference."""
     if snapshot.attrs.get("stale"):
@@ -165,7 +219,15 @@ def rank_daily_candidates(snapshot, *, count=5, preferred_price=10.0, expected_d
     frame = frame.sort_values(["preferred", "screen_score", "code"], ascending=[False, False, True])
     selected = {}
     limit = max(1, min(int(count), 5))
-    for _, row in frame.head(limit + (2 if reserves is not None else 0)).iterrows():
+    industries = {}
+    for _, row in frame.iterrows():
+        if len(selected) >= (20 if reserves is not None else limit):
+            break
+        industry = _industry(row)
+        if industry:
+            if industries.get(industry, 0) >= 2:
+                continue
+            industries[industry] = industries.get(industry, 0) + 1
         reasons = [f"初筛 {row['screen_score']:.1f}/100",
                    f"成交额 {float(row['amount']) / 1e8:.2f}亿"]
         for key, label in (("pe_ratio", "PE"), ("pb_ratio", "PB"),
@@ -176,7 +238,7 @@ def rank_daily_candidates(snapshot, *, count=5, preferred_price=10.0, expected_d
                 continue
             if math.isfinite(value):
                 reasons.append(f"{label} {value:.2f}" + ("%。" if key == "turnover_rate" else "。"))
-        selected[row["code"]] = {"name": str(row["name"]), "rank": len(selected) + 1,
+        selected[row["code"]] = {"name": str(row["name"]), "rank": len(selected) + 1, "industry": industry,
             "snapshot_price": float(row["price"]), "trade_date": expected_date,
             "screen_score": float(row["screen_score"]), "snapshot_source": snapshot.attrs.get("snapshot_source", ""),
             "preferred_max_price": preferred_price,
@@ -187,14 +249,18 @@ def rank_daily_candidates(snapshot, *, count=5, preferred_price=10.0, expected_d
     return selected
 
 
-def prepare_daily_selection(config, watch_codes, *, snapshot_loader=None):
+def prepare_daily_selection(config, watch_codes, *, snapshot_loader=None, history_loader=None):
     """Caller-side 90-second ceiling; a discovery failure never blocks watchlists."""
     count = max(1, min(int(config.daily_recommendation_count), 5))
     result = {"watch_codes": list(watch_codes), "requested": count,
               "preferred_max_price": config.daily_recommendation_preferred_price,
               "candidates": {}, "unavailable": False}
     try:
+        deadline = time.monotonic() + 87
         loader = snapshot_loader or fetch_snapshot_with_fallback
+        if history_loader is None and snapshot_loader is None:
+            from src.services.screening.daily import fetch_daily_history
+            history_loader = fetch_daily_history
         def discover():
             completed = _selection_date()
             live = _live_date(completed)
@@ -235,7 +301,8 @@ def prepare_daily_selection(config, watch_codes, *, snapshot_loader=None):
                             item["reasons"] = ["初筛快照无日期，仅作候选，价格经双源复核"]
                     logger.info("Screening source=%s rows=%s completed=%s expected=%s provisional=%s",
                                 source, len(snapshot), completed, live, provisional)
-                    return candidates, reserves
+                    return _rerank({**candidates, **reserves}, count, completed,
+                                   history_loader, min(18, deadline - time.monotonic()))
                 except Exception as exc:
                     reason = str(exc) if str(exc) in {
                         "Daily screening refuses a stale fallback snapshot", "No eligible rows for completed session",

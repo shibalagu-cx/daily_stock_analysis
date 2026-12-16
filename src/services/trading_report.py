@@ -99,8 +99,14 @@ def _session_confirmed(result, candidate):
                 and abs(price - base) <= 0.01 * base + 1e-9)
 
 
+def candidate_review(result, candidate):
+    if not _session_confirmed(result, candidate):
+        return "C", "session_or_price_unconfirmed"
+    return recommendation_grade(result)
+
+
 def candidate_qualified(result, candidate):
-    return _session_confirmed(result, candidate) and recommendation_grade(result)[0] in {"A", "B"}
+    return candidate_review(result, candidate)[0] in {"A", "B"}
 
 
 def recommendation_grade(result):
@@ -116,6 +122,8 @@ def recommendation_grade(result):
     entry, stop, target = (points.get(k) for k in ("ideal_buy", "stop_loss", "take_profit"))
     if any(_number(value) is None for value in (entry, stop, target)) or not 0 < stop < entry < target:
         return "C", "交易计划缺失或点位关系尚待复核"
+    if entry - stop > entry * 0.08 + 1e-9:
+        return "C", "止损距离超过波段上限"
     ratio = (target - entry) / (entry - stop)
     if ratio < 1.0 and not math.isclose(ratio, 1.0, rel_tol=1e-9):
         return "C", "预期收益与止损空间不匹配"
@@ -170,7 +178,7 @@ def _card(result, *, recommendation=None):
         header.append(f"参考价 {price:.2f}元")
     if plan_usable and valid and getattr(result, "action", None) not in {"sell", "reduce"}:
         header.append(f"保守计划盈亏比：{(target-entry)/(entry-stop):.2f}（未扣费）")
-        if 0 < entry - stop <= 0.05 + 1e-9 and re.fullmatch(r"[036]\d{5}", code):
+        if re.fullmatch(r"[036]\d{5}", code):
             stressed = max(0, target - entry - 0.02) / (entry - stop + 0.02)
             header.append(f"买卖各滑点1分后 {stressed:.2f}")
     if header:
@@ -196,23 +204,54 @@ def _card(result, *, recommendation=None):
         if exit_rule and exit_rule not in (conclusion, _trade_text(points.get("stop_loss"))):
             lines.append("持仓｜" + exit_rule)
     elif (verified and not risk and not partial and not sanity.get("suppressed")
-          and entry and stop and 0 < stop < entry and target is None):
-        lines.extend([f"🎯 观察价｜{entry:g}元（计划不完整，仅供复核）",
-                      f"🛑 条件止损｜{stop:g}元（原交易条件成立后适用）",
-                      "🏁 止盈｜暂无明确目标，暂不计算盈亏比。"])
+          and any(v is None for v in (entry, stop, target))
+          and not (entry and stop and stop >= entry) and not (entry and target and target <= entry)
+          and not (stop and target and stop >= target)):
+        conclusion = _trade_text(core.get("one_sentence"))
+        if conclusion:
+            lines.append("📌 " + conclusion)
+        if entry:
+            lines.append(f"🎯 观察价｜{entry:g}元（条件未齐，暂不执行）")
+        if stop:
+            lines.append(f"🛑 条件止损｜{stop:g}元（仅供原计划复核）")
+        if entry and target:
+            lines.append(f"🏁 目标参考｜{target:g}元（计划未成立）")
+        missing = [name for name, value in (("买入价", entry), ("止损位", stop), ("止盈位", target)) if value is None]
+        lines.append("⚠️ 尚未确认" + "、".join(missing) + "，不计算盈亏比。")
+        if not entry:
+            lines.append("空仓｜等待趋势和入场条件确认。")
+        elif stop is None:
+            lines.append("空仓｜缺少有效防守位，观察价不作为买入指令。")
+        holding = _trade_text(_mapping(core.get("position_advice")).get("has_position"))
+        if holding and holding != conclusion and not re.search(r"加仓买入|立即买入|\d+成|\d+%", holding):
+            lines.append("持仓观察｜" + holding)
     else:
         reason = ("上市或交易状态风险待核" if risk else "报告关键字段缺失" if partial else
                   "重要行情未通过核验" if not verified else "点位冲突，交易计划待复核" if sanity.get("suppressed")
                   else "交易计划不完整或点位冲突")
         if sanity.get("suppressed") and not sanity.get("inverted") and verified and not risk and not partial:
-            reason = "止损或止盈空间过窄，未通过波段复核"
+            reason = ("止损距离过宽，超出波段风险上限" if "stop_too_wide" in sanity.get("warnings", [])
+                      else "止损或止盈空间过窄，未通过波段复核")
         lines.append(f"⚠️ {reason}，暂不提供交易价位。")
     if recommendation:
         reasons = [_trade_text(r).rstrip("。") for r in recommendation.get("reasons", [])]
         perspective = _mapping(dash.get("data_perspective"))
         reasons.extend([_trade_text(_mapping(perspective.get(key)).get(field)).rstrip("。")
                         for key, field in (("trend_status", "ma_alignment"), ("volume_analysis", "volume_status"))])
+        if recommendation.get("industry"):
+            reasons.insert(0, _trade_text(recommendation["industry"]))
         lines.append("入选依据｜" + " · ".join(dict.fromkeys(filter(None, reasons))))
+        supplementary = _mapping(quality.get("supplementary_fields"))
+        activity = []
+        for key, label in (("volume_ratio", "量比"), ("turnover_rate", "换手率")):
+            field = _mapping(supplementary.get(key))
+            value = _number(field.get("value"))
+            if value is not None and field.get("quote_date") and field["quote_date"] == quality.get("quote_date"):
+                activity.append(f"{label}{value:.2f}" + ("%" if key == "turnover_rate" else ""))
+        if activity:
+            lines.append("量价参考｜" + " · ".join(activity))
+        if grade == "B":
+            lines.append("触发条件｜等待价格企稳和量能确认，止损位失守则计划失效。")
         preferred = recommendation.get("preferred_max_price", 10)
         latest_price = price if price is not None else _number(recommendation.get("snapshot_price"))
         if latest_price is not None and latest_price > preferred:
@@ -227,6 +266,23 @@ def _card(result, *, recommendation=None):
         if facts:
             basis = "累计" if financial.get("period_basis") == "year_to_date" else ""
             lines.append(f"{financial.get('report_date') or '报告期待核'}{basis}｜" + " · ".join(facts))
+        warnings = []
+        cash = _number(financial.get("operating_cash_flow"))
+        if cash is not None and cash < 0:
+            warnings.append("经营现金净流出，需核对回款与营运资金变化")
+        flow = _mapping(_mapping(getattr(result, "fundamental_context", None)).get("capital_flow"))
+        flow_data = _mapping(_mapping(flow.get("data")).get("stock_flow"))
+        net = _number(flow_data.get("main_net_inflow"))
+        if net is None or not flow_data.get("trade_date") or flow_data["trade_date"] != quality.get("quote_date"):
+            warnings.append("资金方向未确认")
+        else:
+            lines.append(f"资金参考｜大单及特大单净额 {net/1e4:+.2f}万元（单源）")
+        if dash.get("pending_regulatory_sources"):
+            warnings.append("监管线索待核实")
+        if _mapping(dash.get("intelligence")).get("positive_catalysts") and dash.get("news_sources"):
+            lines.append("催化判断｜有潜在线索，仍需量价确认。")
+        if warnings:
+            lines.append("风险｜" + "；".join(warnings) + "。")
     date = quality.get("quote_date") or quality.get("session_date")
     if date:
         stamp = quality.get("provider_timestamp")
@@ -252,7 +308,10 @@ def render_trading_report(results, *, report_date=None, selection=None):
     watch_codes = set(selection.get("watch_codes", [r.code for r in results]))
     day = report_date or get_market_now("cn").strftime("%Y-%m-%d")
     lines = [f"## 🎯 {day} 自选股交易计划 · 1—2周", ""]
-    failures = format_analysis_failures(results, "zh")
+    failed = [item for r in results for item in (_mapping(r.dashboard).get("batch_failures") or [])
+              if isinstance(item, dict)]
+    failures = format_analysis_failures([], "zh", failures=[item for item in failed
+                                        if item.get("code") in watch_codes or item.get("code") not in candidates])
     if failures:
         lines.extend([failures, ""])
     unavailable = selection.get("unavailable") or (bool(candidates) and not any(
@@ -285,6 +344,12 @@ def render_trading_report(results, *, report_date=None, selection=None):
             if result.code in watch_codes:
                 continue
             lines.extend([_card(result, recommendation=candidates[result.code]), "\n---\n"])
+    if candidates:
+        finished = {r.code for r in results if r.code in candidates and getattr(r, "success", True)}
+        incomplete = len(set(candidates) - finished)
+        timeouts = {x.get("code") for x in failed if x.get("reason") == "timeout"} & (set(candidates) - finished)
+        detail = f"（含超时{len(timeouts)}只）" if timeouts else ""
+        lines.append(f"候选复核｜完成{len(finished)}只，未通过{len(finished - selected_codes)}只，未完成{incomplete}只{detail}。")
     lines.append(f"生成时间：{get_market_now('cn'):%Y-%m-%d %H:%M CST}")
     return "\n".join(lines)
 
