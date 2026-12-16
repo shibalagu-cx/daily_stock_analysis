@@ -35,7 +35,7 @@ from tenacity import (
 )
 
 from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS,is_bse_code, is_st_stock, is_kc_cy_stock, normalize_stock_code, _is_hk_market
-from .realtime_types import UnifiedRealtimeQuote, ChipDistribution
+from .realtime_types import UnifiedRealtimeQuote, ChipDistribution, provider_session_metadata, market_stats_metadata
 from src.config import get_config
 from src.core.trading_calendar import get_effective_trading_date
 import os
@@ -105,6 +105,8 @@ TUSHARE_PERMISSION_COOLDOWN_SECONDS = 6 * 3600
 # because Tushare's rate-limit message ("抱歉，您每分钟最多访问该接口80次，权限的具体详情访问...")
 # also contains the substring "权限".
 _RATE_LIMIT_PATTERNS = (
+    "频率超限",
+    "频次超限",
     "每分钟最多访问",
     "每天最多访问",
     "每小时最多访问",
@@ -184,6 +186,10 @@ def is_tushare_rate_limit_message(message: str) -> bool:
 def is_tushare_permission_message(message: str, *, code: Optional[int] = None) -> bool:
     """Return True when a Tushare response indicates missing endpoint permission or points."""
     text = str(message or "").strip()
+    if any(pattern in text.lower() for pattern in (
+        "请指定正确的接口名", "接口不存在", "invalid api name", "unknown api", "api not found",
+    )):
+        return False
     if text and any(pattern in text.lower() for pattern in _RATE_LIMIT_PATTERNS):
         return False
     if code in _PERMISSION_DENIED_CODES:
@@ -367,6 +373,7 @@ class TushareFetcher(BaseFetcher):
         self._call_count = 0  # 当前分钟内的调用次数
         self._minute_start: Optional[float] = None  # 当前计数周期开始时间
         self._api: Optional[object] = None  # Tushare API 实例
+        self._calendar_lock = threading.Lock()
         self.date_list: Optional[List[str]] = None  # 交易日列表缓存（倒序，最新日期在前）
         self._date_list_end: Optional[str] = None  # 缓存对应的截止日期，用于跨日刷新
         self._denied_apis: Dict[str, Tuple[float, str]] = {}
@@ -521,6 +528,18 @@ class TushareFetcher(BaseFetcher):
             )
         return newly_local
 
+    def get_financial_report_endpoint(self, stock_code: str, endpoint: str) -> pd.DataFrame:
+        """Reuse the authenticated client, rate limit and per-endpoint permission breaker."""
+        fields = {
+            "income": "ts_code,end_date,ann_date,revenue,n_income_attr_p",
+            "cashflow": "ts_code,end_date,ann_date,n_cashflow_act",
+            "fina_indicator": "ts_code,end_date,ann_date,profit_dedt,roe,debt_to_assets",
+        }
+        if endpoint not in fields:
+            raise ValueError("Unsupported financial endpoint")
+        return self._invoke_pro_api(endpoint, ts_code=self._convert_stock_code(stock_code),
+                                    fields=fields[endpoint])
+
     def _invoke_pro_api(self, method_name: str, **kwargs) -> pd.DataFrame:
         """Execute a Tushare Pro endpoint with pre-rate-limit permission circuit-breaking."""
         if self._api is None:
@@ -614,7 +633,11 @@ class TushareFetcher(BaseFetcher):
         return datetime.now(ZoneInfo("Asia/Shanghai"))
 
     def _get_trade_dates(self, end_date: Optional[str] = None) -> List[str]:
-        """按自然日刷新交易日历缓存，避免服务跨日后继续复用旧日历。"""
+        """Serialize calendar refreshes across workers sharing this fetcher."""
+        with self.__dict__.setdefault("_calendar_lock", threading.Lock()):
+            return self._load_trade_dates(end_date)
+
+    def _load_trade_dates(self, end_date: Optional[str]) -> List[str]:
         if self._api is None or self.is_api_denied("trade_cal"):
             return []
 
@@ -633,6 +656,13 @@ class TushareFetcher(BaseFetcher):
                 end_date=requested_end_date,
             )
         except TusharePermissionError:
+            return []
+        except Exception as exc:
+            if not is_tushare_rate_limit_error(exc):
+                raise
+            logger.warning("Tushare trade_cal throttled; suppress repeated requests for this session")
+            self.date_list = []
+            self._date_list_end = requested_end_date
             return []
 
         if df_cal is None or not hasattr(df_cal, "empty") or isinstance(df_cal, pd.DataFrame) is False:
@@ -1025,7 +1055,7 @@ class TushareFetcher(BaseFetcher):
         获取实时行情
 
         策略：
-        1. 优先尝试 Pro 接口（需要2000积分）：数据全，稳定性高
+        1. 优先尝试官方 rt_k 接口（需单独开通权限）
         2. 失败降级到旧版接口：门槛低，数据较少
 
         Args:
@@ -1052,25 +1082,39 @@ class TushareFetcher(BaseFetcher):
         # 尝试 Pro 接口（若此前已确认无权限则直接跳过，不占用限流配额）
         try:
             ts_code = self._convert_stock_code(stock_code)
-            df = self._invoke_pro_api("quotation", ts_code=ts_code)
+            df = self._invoke_pro_api(
+                "rt_k", ts_code=ts_code,
+                fields="ts_code,name,pre_close,high,open,low,close,vol,amount,trade_time",
+            )
 
             if df is not None and not df.empty:
                 row = df.iloc[0]
+                returned_code = str(row.get('ts_code', '')).strip().upper()
+                if returned_code != ts_code:
+                    raise DataFetchError("Tushare rt_k returned another or missing stock identity")
+                metadata = provider_session_metadata(timestamp_value=row.get('trade_time'))
+                if not metadata.get("provider_timestamp"):
+                    raise DataFetchError("Tushare rt_k returned no provider timestamp")
+                price = safe_float(row.get('close'))
+                pre_close = safe_float(row.get('pre_close'))
+                if price is None or price <= 0 or pre_close is None or pre_close <= 0:
+                    raise DataFetchError("Tushare rt_k returned incomplete prices")
                 logger.debug(f"Tushare Pro realtime quote fetched successfully: {stock_code}")
 
                 return UnifiedRealtimeQuote(
                     code=normalized_code,
                     name=str(row.get('name', '')),
                     source=RealtimeSource.TUSHARE,
-                    price=safe_float(row.get('price')),
-                    change_pct=safe_float(row.get('pct_chg')),  # Pro 接口通常直接返回涨跌幅
-                    change_amount=safe_float(row.get('change')),
+                    **metadata,
+                    price=price,
+                    change_pct=round((price / pre_close - 1) * 100, 2),
+                    change_amount=price - pre_close,
                     volume=safe_int(row.get('vol')),
                     amount=safe_float(row.get('amount')),
                     high=safe_float(row.get('high')),
                     low=safe_float(row.get('low')),
                     open_price=safe_float(row.get('open')),
-                    pre_close=safe_float(row.get('pre_close')),
+                    pre_close=pre_close,
                     turnover_rate=safe_float(row.get('turnover_ratio')), # Pro 接口可能有换手率
                     pe_ratio=safe_float(row.get('pe')),
                     pb_ratio=safe_float(row.get('pb')),
@@ -1078,7 +1122,7 @@ class TushareFetcher(BaseFetcher):
                 )
         except Exception as e:
             # 仅记录调试日志，不报错，继续尝试降级
-            logger.debug(f"Tushare Pro realtime quote unavailable (possibly insufficient points): {e}")
+            logger.info("Tushare rt_k unavailable stock=%s reason=%s; trying legacy quote", stock_code, type(e).__name__)
 
         # 降级：尝试旧版接口
         try:
@@ -1104,7 +1148,7 @@ class TushareFetcher(BaseFetcher):
             change_pct = (change_amount / pre_close) * 100
 
             raw_volume = safe_int(row.get('volume'))
-            volume = raw_volume // 100 if raw_volume is not None else None
+            volume = raw_volume
             raw_name = row.get('name')
             name = "" if pd.isna(raw_name) else str(raw_name)
 
@@ -1113,10 +1157,12 @@ class TushareFetcher(BaseFetcher):
                 code=normalized_code,
                 name=name,
                 source=RealtimeSource.TUSHARE,
+                upstream_source="sina",
+                **provider_session_metadata(date_value=row.get('date'), time_value=row.get('time')),
                 price=price,
                 change_pct=round(change_pct, 2),
                 change_amount=round(change_amount, 2),
-                volume=volume,  # 转换为手
+                volume=volume,  # Legacy Sina volume is already in shares.
                 amount=safe_float(row.get('amount')),
                 high=safe_float(row.get('high')),
                 low=safe_float(row.get('low')),
@@ -1186,25 +1232,29 @@ class TushareFetcher(BaseFetcher):
                         change_pct = safe_float(row.get('pct_chg'))
                         if current is None or current <= 0 or change_pct is None:
                             continue
-                        prev_close = safe_float(row.get('pre_close'), default=0.0)
+                        prev_close = safe_float(row.get('pre_close'))
                         change_val = safe_float(row.get('change'))
                         if change_val is None:
-                            change_val = round(current - prev_close, 4) if prev_close > 0 else 0.0
-                        amount_val = safe_float(row.get('amount'), default=0.0)
+                            change_val = round(current - prev_close, 4) if prev_close and prev_close > 0 else None
+                        amount_val = safe_float(row.get('amount'))
+                        high, low = safe_float(row.get('high')), safe_float(row.get('low'))
 
                         results.append({
                             'code': ts_code.split('.')[0], # 兼容 sh000001 格式需转换，这里保持纯数字
                             'name': name,
+                            'quote_date': row_date.isoformat(),
+                            'snapshot_kind': 'daily_close',
+                            'source': 'tushare',
                             'current': current,
                             'change': change_val,
                             'change_pct': change_pct,
-                            'open': safe_float(row.get('open'), default=0.0),
-                            'high': safe_float(row.get('high'), default=0.0),
-                            'low': safe_float(row.get('low'), default=0.0),
+                            'open': safe_float(row.get('open')),
+                            'high': high,
+                            'low': low,
                             'prev_close': prev_close,
-                            'volume': safe_float(row.get('vol'), default=0.0),
-                            'amount': amount_val * 1000, # 千元转元
-                            'amplitude': 0.0 # Tushare index_daily 不直接返回振幅
+                            'volume': safe_float(row.get('vol')),
+                            'amount': amount_val * 1000 if amount_val is not None else None,
+                            'amplitude': (high - low) / prev_close * 100 if high and low and prev_close and prev_close > 0 and high >= low > 0 else None,
                         })
                 except TusharePermissionError:
                     return None
@@ -1222,7 +1272,43 @@ class TushareFetcher(BaseFetcher):
 
         return None
 
-    def get_market_stats(self, *, allow_cache: bool = True) -> Optional[dict]:
+    capital_flow_markets = {"cn"}
+
+    def get_capital_flow(self, stock_code: str) -> Optional[dict]:
+        """Dated fallback for large and extra-large order net purchases, in CNY."""
+        import math
+        from src.core.trading_calendar import infer_market_phase, resolve_historical_daily_bar_date
+        if self._api is None or self.is_api_denied("moneyflow"):
+            return None
+        now = self._get_china_now()
+        phase = infer_market_phase("cn", current_time=now).value
+        if phase not in {"premarket", "postmarket", "non_trading"}:
+            return None
+        day = resolve_historical_daily_bar_date("cn", now.date(), phase)
+        if not day:
+            return None
+        key = day.strftime("%Y%m%d")
+        code = self._convert_stock_code(stock_code)
+        amounts = ["buy_lg_amount", "sell_lg_amount", "buy_elg_amount", "sell_elg_amount"]
+        df = self._call_api_with_rate_limit("moneyflow", ts_code=code, trade_date=key,
+                                            fields=",".join(["ts_code", "trade_date", *amounts]))
+        if not isinstance(df, pd.DataFrame) or len(df) != 1:
+            return None
+        row = df.iloc[0]
+        if str(row.get("ts_code")) != code or str(row.get("trade_date")) != key:
+            return None
+        try:
+            values = [float(row.get(col)) for col in amounts]
+        except (ValueError, TypeError):
+            return None
+        if not all(math.isfinite(v) and v >= 0 for v in values) or not any(values):
+            return None
+        buy, sell, large_buy, large_sell = values
+        return {"stock_flow": {"main_net_inflow": (buy - sell + large_buy - large_sell) * 10000,
+                               "trade_date": day.isoformat()},
+                "source_chain": ["tushare:moneyflow:large_and_extra_large"]}
+
+    def get_market_stats(self, *, allow_cache: bool = True, session_date: Optional[str] = None) -> Optional[dict]:
         """
         获取市场涨跌统计 (Tushare Pro)
         2000积分 每天访问该接口 ts.pro_api().rt_k 两次
@@ -1241,12 +1327,12 @@ class TushareFetcher(BaseFetcher):
             current_clock = china_now.strftime("%H:%M")
             current_date = china_now.strftime("%Y%m%d")
 
-            trade_dates = self._get_trade_dates(current_date)
-            if not trade_dates:
+            trade_dates = self._get_trade_dates(current_date) if session_date is None else []
+            if not trade_dates and session_date is None:
                 return None
 
-            if current_date in trade_dates:
-                if current_clock < '09:30' or current_clock > '16:30':
+            if (session_date or "").replace("-", "") == current_date or current_date in trade_dates:
+                if current_clock < '09:30' or current_clock >= '15:00':
                     use_realtime = False
                 else:
                     use_realtime = True
@@ -1258,9 +1344,11 @@ class TushareFetcher(BaseFetcher):
                 if self.is_api_denied("rt_k"):
                     return None
                 try:
-                    df = self._call_api_with_rate_limit("rt_k", ts_code='3*.SZ,6*.SH,0*.SZ,92*.BJ')
+                    df = self._call_api_with_rate_limit("rt_k", ts_code='3*.SZ,6*.SH,0*.SZ,92*.BJ',
+                        fields="ts_code,name,close,pre_close,amount,trade_time")
                     if df is not None and not df.empty:
-                        return self._calc_market_stats(df)
+                        stats = self._calc_market_stats(df)
+                        return {**stats, **market_stats_metadata(df.to_dict("records"), source="tushare")} if stats else None
                 except TusharePermissionError:
                     return None
                 except Exception as e:
@@ -1268,12 +1356,14 @@ class TushareFetcher(BaseFetcher):
                     return None
             else:
 
-                if current_date not in trade_dates:
+                if session_date is not None:
+                    last_date = datetime.strptime(session_date.replace("-", ""), "%Y%m%d").strftime("%Y%m%d")
+                elif current_date not in trade_dates:
                     last_date = self._pick_trade_date(trade_dates, use_today=True)  # 拿最近的日期
                 else:
                     if current_clock < '09:30': 
                         last_date = self._pick_trade_date(trade_dates, use_today=False)  # 拿取前一天的数据
-                    else:  # 即 '> 16:30'                  
+                    else:  # Completed session
                         last_date = self._pick_trade_date(trade_dates, use_today=True)  # 拿取当天的数据
 
                 if last_date is None or self.is_api_denied("daily") or self.is_api_denied("stock_basic"):
@@ -1282,11 +1372,19 @@ class TushareFetcher(BaseFetcher):
                 try:
                     df = self._call_api_with_rate_limit(
                         "daily",
-                        ts_code='3*.SZ,6*.SH,0*.SZ,92*.BJ',
-                        start_date=last_date,
-                        end_date=last_date,
+                        trade_date=last_date,
+                        limit=6000,
                     )
                     if df is None or df.empty:
+                        return None
+                    if len(df) >= 6000:
+                        extra = self._call_api_with_rate_limit("daily", trade_date=last_date, limit=6000, offset=6000)
+                        if extra is None or len(extra) >= 6000:
+                            logger.warning("[Tushare] Full-market daily coverage is incomplete")
+                            return None
+                        df = pd.concat([df, extra], ignore_index=True)
+                    if "ts_code" in df and df["ts_code"].duplicated().any():
+                        logger.warning("[Tushare] Duplicate stocks in full-market daily response")
                         return None
                     # 为防止不同接口返回的列名大小写不一致（例如 rt_k 返回小写，daily 返回大写），统一将列名转为小写
                     df = df.copy()
@@ -1308,7 +1406,8 @@ class TushareFetcher(BaseFetcher):
                             for val, raw in zip(numeric_amounts, df['amount'])
                         ]
 
-                    return self._calc_market_stats(df)
+                    stats = self._calc_market_stats(df)
+                    return {**stats, **market_stats_metadata(df.to_dict("records"), source="tushare", snapshot_kind="daily_close")} if stats else None
                 except TusharePermissionError:
                     return None
                 except Exception as e:

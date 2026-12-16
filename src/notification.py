@@ -62,7 +62,8 @@ from src.schemas.decision_action import (
 )
 from bot.models import BotMessage
 from src.utils.sanitize import sanitize_diagnostic_text
-from src.formatters import strip_hidden_markdown_metadata
+from src.core.trading_calendar import get_market_now
+from src.formatters import strip_hidden_markdown_metadata, format_report_evidence, format_analysis_failures
 from src.utils.data_processing import (
     signal_attribution_has_content,
     signal_attribution_weight_items,
@@ -443,6 +444,9 @@ class NotificationService(
         report_date: Optional[str] = None,
     ) -> str:
         """Generate the aggregate report content used by merge/save/push paths."""
+        if getattr(getattr(self, "_config", None), "trading_mode", False) is True:
+            from src.services.trading_report import render_trading_report
+            return render_trading_report(results, report_date=report_date)
         normalized_type = self._normalize_report_type(report_type)
         if normalized_type == ReportType.BRIEF:
             return self.generate_brief_report(results, report_date=report_date)
@@ -487,6 +491,9 @@ class NotificationService(
             lines.extend([status_line, ""])
         elif lines and lines[-1] != "":
             lines.append("")
+        failures = format_analysis_failures(results, report_language)
+        if failures:
+            lines.extend([failures, ""])
 
     def _should_show_llm_model(self) -> bool:
         return bool(getattr(self._config, "report_show_llm_model", self._report_show_llm_model))
@@ -987,7 +994,7 @@ class NotificationService(
             Markdown 格式的日报内容
         """
         if report_date is None:
-            report_date = datetime.now().strftime('%Y-%m-%d')
+            report_date = get_market_now('cn').strftime('%Y-%m-%d')
         report_language = self._get_report_language(results)
         labels = get_report_labels(report_language)
 
@@ -996,7 +1003,7 @@ class NotificationService(
             f"# 📅 {report_date} {labels['report_title']}",
             "",
             f"> {labels['analyzed_prefix']} **{len(results)}** {labels['stock_unit']} | "
-            f"{labels['generated_at_label']}：{datetime.now().strftime('%H:%M:%S')}",
+            f"{labels['generated_at_label']}：{get_market_now('cn').strftime('%H:%M:%S')}",
         ]
         self._append_market_status_line(report_lines, results, report_language)
         report_lines.extend(["---", ""])
@@ -1017,7 +1024,7 @@ class NotificationService(
             "| 指标 | 数值 |",
             "|------|------|",
             f"| 🟢 {labels['buy_label']} | **{buy_count}** {labels['stock_unit_compact']} |",
-            f"| 🟡 {labels['watch_label']} | **{hold_count}** {labels['stock_unit_compact']} |",
+            f"| 🟡 {labels['neutral_label']} | **{hold_count}** {labels['stock_unit_compact']} |",
             f"| 🔴 {labels['sell_label']} | **{sell_count}** {labels['stock_unit_compact']} |",
             f"| 📈 {labels['avg_score_label']} | **{avg_score:.1f}** |",
             "",
@@ -1176,7 +1183,7 @@ class NotificationService(
         # 底部信息（去除免责声明）
         report_lines.extend([
             "",
-            f"*{labels['generated_at_label']}：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*",
+            f"*{labels['generated_at_label']}：{get_market_now('cn').strftime('%Y-%m-%d %H:%M:%S')}*",
         ])
 
         return "\n".join(report_lines)
@@ -1342,6 +1349,9 @@ class NotificationService(
             Markdown 格式的决策仪表盘日报
         """
         config = get_config()
+        if getattr(config, "trading_mode", False) is True:
+            from src.services.trading_report import render_trading_report
+            return render_trading_report(results, report_date=report_date)
         report_language = self._get_report_language(results)
         labels = get_report_labels(report_language)
 
@@ -1374,7 +1384,7 @@ class NotificationService(
                 return out
 
         if report_date is None:
-            report_date = datetime.now().strftime('%Y-%m-%d')
+            report_date = get_market_now('cn').strftime('%Y-%m-%d')
 
         # 按评分排序（高分在前）
         sorted_results = sorted(results, key=lambda x: x.sentiment_score, reverse=True)
@@ -1385,7 +1395,7 @@ class NotificationService(
             f"# 🎯 {report_date} {labels['dashboard_title']}",
             "",
             f"> {labels['analyzed_prefix']} **{len(results)}** {labels['stock_unit']} | "
-            f"🟢{labels['buy_label']}:{buy_count} 🟡{labels['watch_label']}:{hold_count} 🔴{labels['sell_label']}:{sell_count}",
+            f"🟢{labels['buy_label']}:{buy_count} 🟡{labels['neutral_label']}:{hold_count} 🔴{labels['sell_label']}:{sell_count}",
         ]
         self._append_market_status_line(report_lines, results, report_language)
 
@@ -1677,6 +1687,10 @@ class NotificationService(
                 if self._append_data_sources_line(report_lines, result, labels):
                     report_lines.append("")
 
+                evidence = format_report_evidence(result, report_language)
+                if evidence:
+                    report_lines.extend([evidence, ""])
+
                 report_lines.extend([
                     "---",
                     "",
@@ -1685,7 +1699,7 @@ class NotificationService(
         # 底部（去除免责声明）
         report_lines.extend([
             "",
-            f"*{labels['generated_at_label']}：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*",
+            f"*{labels['generated_at_label']}：{get_market_now('cn').strftime('%Y-%m-%d %H:%M:%S')}*",
         ])
         models = self._collect_models_used(results)
         if models:
@@ -1695,17 +1709,20 @@ class NotificationService(
 
     def generate_wechat_dashboard(self, results: List[AnalysisResult]) -> str:
         """
-        生成企业微信决策仪表盘精简版（控制在4000字符内）
+        生成企业微信决策仪表盘完整版（发送阶段按 UTF-8 字节预算分段）
 
-        只保留核心结论和狙击点位
+        保留完整报告字段与来源；由发送器分段。
 
         Args:
             results: 分析结果列表
 
         Returns:
-            精简版决策仪表盘
+            完整决策仪表盘
         """
         config = get_config()
+        if getattr(config, "trading_mode", False) is True:
+            from src.services.trading_report import render_trading_report
+            return render_trading_report(results)
         report_language = self._get_report_language(results)
         labels = get_report_labels(report_language)
         if getattr(config, 'report_renderer_enabled', False) and results:
@@ -1713,14 +1730,14 @@ class NotificationService(
             out = render(
                 platform='wechat',
                 results=results,
-                report_date=datetime.now().strftime('%Y-%m-%d'),
+                report_date=get_market_now('cn').strftime('%Y-%m-%d'),
                 summary_only=self._report_summary_only,
                 extra_context={"report_language": report_language},
             )
             if out:
                 return out
 
-        report_date = datetime.now().strftime('%Y-%m-%d')
+        report_date = get_market_now('cn').strftime('%Y-%m-%d')
 
         # 按评分排序
         sorted_results = sorted(results, key=lambda x: x.sentiment_score, reverse=True)
@@ -1731,7 +1748,7 @@ class NotificationService(
             f"## 🎯 {report_date} {labels['dashboard_title']}",
             "",
             f"> {len(results)} {labels['stock_unit']} | "
-            f"🟢{labels['buy_label']}:{buy_count} 🟡{labels['watch_label']}:{hold_count} 🔴{labels['sell_label']}:{sell_count}",
+            f"🟢{labels['buy_label']}:{buy_count} 🟡{labels['neutral_label']}:{hold_count} 🔴{labels['sell_label']}:{sell_count}",
         ]
         self._append_market_status_line(lines, results, report_language)
 
@@ -1769,7 +1786,7 @@ class NotificationService(
                 # 核心决策（一句话）
                 one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary
                 if one_sentence:
-                    lines.append(f"📌 **{one_sentence[:80]}**")
+                    lines.append(f"📌 **{one_sentence}**")
                     lines.append("")
                 # 重要信息区（舆情+基本面）
                 info_lines = []
@@ -1781,10 +1798,10 @@ class NotificationService(
 
                 # 业绩预期
                 if intel.get('earnings_outlook'):
-                    outlook = str(intel['earnings_outlook'])[:60]
+                    outlook = str(intel['earnings_outlook'])
                     info_lines.append(f"📊 {labels['earnings_outlook_label']}: {outlook}")
                 if intel.get('sentiment_summary'):
-                    sentiment = str(intel['sentiment_summary'])[:50]
+                    sentiment = str(intel['sentiment_summary'])
                     info_lines.append(f"💭 {labels['sentiment_summary_label']}: {sentiment}")
                 if info_lines:
                     lines.extend(info_lines)
@@ -1794,9 +1811,9 @@ class NotificationService(
                 risks = intel.get('risk_alerts', []) if intel else []
                 if risks:
                     lines.append(f"🚨 **{labels['risk_alerts_label']}**:")
-                    for risk in risks[:2]:  # 最多显示2条
+                    for risk in risks:
                         risk_str = str(risk)
-                        risk_text = risk_str[:50] + "..." if len(risk_str) > 50 else risk_str
+                        risk_text = risk_str
                         lines.append(f"   • {risk_text}")
                     lines.append("")
 
@@ -1804,9 +1821,9 @@ class NotificationService(
                 catalysts = intel.get('positive_catalysts', []) if intel else []
                 if catalysts:
                     lines.append(f"✨ **{labels['positive_catalysts_label']}**:")
-                    for cat in catalysts[:2]:  # 最多显示2条
+                    for cat in catalysts:
                         cat_str = str(cat)
-                        cat_text = cat_str[:50] + "..." if len(cat_str) > 50 else cat_str
+                        cat_text = cat_str
                         lines.append(f"   • {cat_text}")
                     lines.append("")
 
@@ -1818,11 +1835,11 @@ class NotificationService(
                     take_profit = str(sniper.get('take_profit', ''))
                     points = []
                     if ideal_buy:
-                        points.append(f"🎯{labels['ideal_buy_label']}:{ideal_buy[:15]}")
+                        points.append(f"🎯{labels['ideal_buy_label']}:{ideal_buy}")
                     if stop_loss:
-                        points.append(f"🛑{labels['stop_loss_label']}:{stop_loss[:15]}")
+                        points.append(f"🛑{labels['stop_loss_label']}:{stop_loss}")
                     if take_profit:
-                        points.append(f"🎊{labels['take_profit_label']}:{take_profit[:15]}")
+                        points.append(f"🎊{labels['take_profit_label']}:{take_profit}")
                     if points:
                         lines.append(" | ".join(points))
                         lines.append("")
@@ -1833,9 +1850,9 @@ class NotificationService(
                     no_pos = str(pos_advice.get('no_position', ''))
                     has_pos = str(pos_advice.get('has_position', ''))
                     if no_pos:
-                        lines.append(f"🆕 {labels['no_position_label']}: {no_pos[:50]}")
+                        lines.append(f"🆕 {labels['no_position_label']}: {no_pos}")
                     if has_pos:
-                        lines.append(f"💼 {labels['has_position_label']}: {has_pos[:50]}")
+                        lines.append(f"💼 {labels['has_position_label']}: {has_pos}")
                     lines.append("")
 
                 # 多策略综合
@@ -1861,7 +1878,7 @@ class NotificationService(
                         )
                     summary = localize_strategy_synthesis_summary(strategy_synthesis, report_language)
                     if summary:
-                        lines.append(summary[:80])
+                        lines.append(summary)
                     lines.append("")
 
                 # 检查清单简化版
@@ -1871,15 +1888,18 @@ class NotificationService(
                     failed_checks = [str(c) for c in checklist if str(c).startswith('❌') or str(c).startswith('⚠️')]
                     if failed_checks:
                         lines.append(f"**{labels['failed_checks_heading']}**:")
-                        for check in failed_checks[:3]:
-                            lines.append(f"   {check[:40]}")
+                        for check in failed_checks:
+                            lines.append(f"   {check}")
                         lines.append("")
 
+                evidence = format_report_evidence(result, report_language)
+                if evidence:
+                    lines.extend([evidence, ""])
                 lines.append("---")
                 lines.append("")
 
         # 底部
-        lines.append(f"*{labels['report_time_label']}: {datetime.now().strftime('%H:%M')}*")
+        lines.append(f"*{labels['report_time_label']}: {get_market_now('cn').strftime('%H:%M')}*")
         models = self._collect_models_used(results)
         if models:
             lines.append(f"*{labels['analysis_model_label']}: {', '.join(models)}*")
@@ -1890,7 +1910,7 @@ class NotificationService(
 
     def generate_wechat_summary(self, results: List[AnalysisResult]) -> str:
         """
-        生成企业微信精简版日报（控制在4000字符内）
+        生成企业微信摘要日报（保留完整句子，发送阶段按字节分段）
 
         Args:
             results: 分析结果列表
@@ -1898,7 +1918,7 @@ class NotificationService(
         Returns:
             精简版 Markdown 内容
         """
-        report_date = datetime.now().strftime('%Y-%m-%d')
+        report_date = get_market_now('cn').strftime('%Y-%m-%d')
         report_language = self._get_report_language(results)
         labels = get_report_labels(report_language)
 
@@ -1912,7 +1932,7 @@ class NotificationService(
             f"## 📅 {report_date} {labels['report_title']}",
             "",
             f"> {labels['analyzed_prefix']} **{len(results)}** {labels['stock_unit_compact']} | "
-            f"🟢{labels['buy_label']}:{buy_count} 🟡{labels['watch_label']}:{hold_count} 🔴{labels['sell_label']}:{sell_count} | "
+            f"🟢{labels['buy_label']}:{buy_count} 🟡{labels['neutral_label']}:{hold_count} 🔴{labels['sell_label']}:{sell_count} | "
             f"{labels['avg_score_label']}:{avg_score:.0f}",
         ]
         self._append_market_status_line(lines, results, report_language)
@@ -1932,19 +1952,19 @@ class NotificationService(
             if news_disclosure:
                 lines.append(news_disclosure)
 
-            # 操作理由（截断）
+            # 操作理由（完整保留，发送阶段分段）
             if hasattr(result, 'buy_reason') and result.buy_reason:
-                reason = result.buy_reason[:80] + "..." if len(result.buy_reason) > 80 else result.buy_reason
+                reason = result.buy_reason
                 lines.append(f"💡 {reason}")
 
             # 核心看点
             if hasattr(result, 'key_points') and result.key_points:
-                points = result.key_points[:60] + "..." if len(result.key_points) > 60 else result.key_points
+                points = result.key_points
                 lines.append(f"🎯 {points}")
 
-            # 风险提示（截断）
+            # 风险提示（完整保留，发送阶段分段）
             if hasattr(result, 'risk_warning') and result.risk_warning:
-                risk = result.risk_warning[:50] + "..." if len(result.risk_warning) > 50 else result.risk_warning
+                risk = result.risk_warning
                 lines.append(f"⚠️ {risk}")
 
             lines.append("")
@@ -1978,8 +1998,11 @@ class NotificationService(
         Returns:
             Brief markdown content.
         """
+        if getattr(getattr(self, "_config", None), "trading_mode", False) is True:
+            from src.services.trading_report import render_trading_report
+            return render_trading_report(results, report_date=report_date)
         if report_date is None:
-            report_date = datetime.now().strftime('%Y-%m-%d')
+            report_date = get_market_now('cn').strftime('%Y-%m-%d')
         report_language = self._get_report_language(results)
         labels = get_report_labels(report_language)
         config = get_config()
@@ -2022,7 +2045,7 @@ class NotificationService(
             if self._append_data_sources_line(lines, r, labels):
                 lines.append("")
         lines.append("")
-        lines.append(f"*{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*")
+        lines.append(f"*{get_market_now('cn').strftime('%Y-%m-%d %H:%M:%S')}*")
         models = self._collect_models_used(results)
         if models:
             lines.append(f"*{labels['analysis_model_label']}: {', '.join(models)}*")
@@ -2040,7 +2063,10 @@ class NotificationService(
         Returns:
             Markdown 格式的单股报告
         """
-        report_date = datetime.now().strftime('%Y-%m-%d %H:%M')
+        if getattr(getattr(self, "_config", None), "trading_mode", False) is True:
+            from src.services.trading_report import render_trading_report
+            return render_trading_report([result])
+        report_date = get_market_now('cn').strftime('%Y-%m-%d %H:%M')
         report_language = self._get_report_language(result)
         labels = get_report_labels(report_language)
         signal_text, signal_emoji, _ = self._get_signal_level(result)
@@ -2089,14 +2115,14 @@ class NotificationService(
                     lines.append(f"### 📰 {labels['info_heading']}")
                     lines.append("")
                     info_added = True
-                lines.append(f"📊 **{labels['earnings_outlook_label']}**: {str(intel['earnings_outlook'])[:100]}")
+                lines.append(f"📊 **{labels['earnings_outlook_label']}**: {str(intel['earnings_outlook'])}")
 
             if intel.get('sentiment_summary'):
                 if not info_added:
                     lines.append(f"### 📰 {labels['info_heading']}")
                     lines.append("")
                     info_added = True
-                lines.append(f"💭 **{labels['sentiment_summary_label']}**: {str(intel['sentiment_summary'])[:80]}")
+                lines.append(f"💭 **{labels['sentiment_summary_label']}**: {str(intel['sentiment_summary'])}")
 
             # 风险警报
             risks = intel.get('risk_alerts', [])
@@ -2107,16 +2133,16 @@ class NotificationService(
                     info_added = True
                 lines.append("")
                 lines.append(f"🚨 **{labels['risk_alerts_label']}**:")
-                for risk in risks[:3]:
-                    lines.append(f"- {str(risk)[:60]}")
+                for risk in risks:
+                    lines.append(f"- {str(risk)}")
 
             # 利好催化
             catalysts = intel.get('positive_catalysts', [])
             if catalysts:
                 lines.append("")
                 lines.append(f"✨ **{labels['positive_catalysts_label']}**:")
-                for cat in catalysts[:3]:
-                    lines.append(f"- {str(cat)[:60]}")
+                for cat in catalysts:
+                    lines.append(f"- {str(cat)}")
 
         if info_added:
             lines.append("")
@@ -2180,6 +2206,10 @@ class NotificationService(
 
         # 财务摘要 / 股东回报 / 关联板块（数据缺失时自动隐藏对应小节）
         self._append_fundamental_blocks(lines, result)
+
+        evidence = format_report_evidence(result, report_language)
+        if evidence:
+            lines.extend([evidence, ""])
 
         lines.append("---")
         if self._should_show_llm_model():
@@ -2419,6 +2449,20 @@ class NotificationService(
             ),
             "",
         ])
+
+        english = self._get_report_language() == "en"
+        deducted_label = "Net profit excluding non-recurring items" if english else "扣非净利润"
+        debt_label = "Debt to assets" if english else "资产负债率"
+        source_label = "Source" if english else "数据来源"
+        missing_label = "Missing fields" if english else "缺失字段（接口未返回或获取失败）"
+        lines.extend([
+            f"- {deducted_label}: {self._format_amount_cn(report.get('net_profit_deducted'), currency)}",
+            f"- {debt_label}: {self._format_percent(report.get('debt_to_assets'))}",
+            f"- {source_label}: {report.get('source') or report.get('field_sources') or 'N/A'}",
+        ])
+        if report.get("missing_reasons"):
+            lines.append(f"- {missing_label}: {', '.join(report['missing_reasons'])}")
+        lines.append("")
 
     def _append_shareholder_return(
         self,
@@ -2753,6 +2797,11 @@ class NotificationService(
         Returns:
             Structured dispatch diagnostics.
         """
+        if getattr(getattr(self, "_config", None), "trading_mode", False) is True and route_type == "report":
+            from src.services.trading_report import compact_market_report
+            compact = compact_market_report(content)
+            if compact != content:
+                content, structured_payload = compact, None
         context_success = self.send_to_context(content)
         if not self.should_broadcast_static_channels():
             if context_success:
@@ -2957,6 +3006,11 @@ class NotificationService(
         Returns:
             是否至少有一个渠道发送成功
         """
+        if getattr(getattr(self, "_config", None), "trading_mode", False) is True and route_type == "report":
+            from src.services.trading_report import compact_market_report
+            compact = compact_market_report(content)
+            if compact != content:
+                content, structured_payload = compact, None
         result = self.send_with_results(
             content,
             email_stock_codes=email_stock_codes,

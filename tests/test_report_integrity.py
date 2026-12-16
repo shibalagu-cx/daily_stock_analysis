@@ -710,7 +710,7 @@ class TestSniperPriceSanityChecks(unittest.TestCase):
         hits = sum(1 for item in risk_summary if expected_warning in item)
         self.assertEqual(hits, 1)
 
-    def test_non_buy_skips_buy_inversion_alert_and_is_idempotent(self) -> None:
+    def test_non_buy_checks_conditional_plan_and_is_idempotent(self) -> None:
         from src.analyzer import validate_sniper_price_sanity
 
         watch_result = self._make_buy_result(
@@ -724,9 +724,10 @@ class TestSniperPriceSanityChecks(unittest.TestCase):
         watch_result.operation_advice = "观望"
 
         warnings = validate_sniper_price_sanity(watch_result, emit_log=False)
-        self.assertEqual(warnings, [])
-        self.assertFalse(watch_result.dashboard["data_perspective"]["price_sanity"]["inverted"])
-        self.assertEqual(len(watch_result.dashboard["intelligence"]["risk_alerts"]), 3)
+        self.assertEqual(warnings, ["take_profit_below_ideal_buy"])
+        self.assertTrue(watch_result.dashboard["data_perspective"]["price_sanity"]["inverted"])
+        self.assertEqual(watch_result.get_sniper_points(), {})
+        self.assertEqual(len(watch_result.dashboard["intelligence"]["risk_alerts"]), 4)
 
         buy_result = self._make_buy_result(
             ideal_buy="100元",

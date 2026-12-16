@@ -199,7 +199,7 @@ def parse_prompt_cache_diagnostics_level(value: Optional[str]) -> str:
 
 
 AGENT_MAX_STEPS_DEFAULT = 10
-FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT = 8.0
+FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT = 20.0
 NEWS_STRATEGY_WINDOWS: Dict[str, int] = {
     "ultra_short": 1,
     "short": 3,
@@ -1267,6 +1267,11 @@ class Config:
 
     # 仅分析结果摘要：true 时只推送汇总，不含个股详情（Issue #262）
     report_summary_only: bool = False
+    # Daily trading workflow: concise plans plus bounded candidate discovery.
+    trading_mode: bool = False
+    analysis_trigger_mode: str = "manual"
+    daily_recommendation_count: int = 5
+    daily_recommendation_preferred_price: float = 10.0
     report_show_llm_model: bool = True
 
     # Report Engine P0: Jinja2 renderer and integrity checks
@@ -1397,8 +1402,8 @@ class Config:
     # 基本面阶段总预算（秒）
     fundamental_stage_timeout_seconds: float = FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT
     # 单能力源调用超时（秒）
-    fundamental_fetch_timeout_seconds: float = 8.0
-    # 单能力失败重试次数（已包含首次）
+    fundamental_fetch_timeout_seconds: float = 10.0
+    # 单能力初次失败后的重试次数（共享获取预算）
     fundamental_retry_max: int = 1
     # 基本面上下文短 TTL（秒）
     fundamental_cache_ttl_seconds: int = 120
@@ -2278,6 +2283,10 @@ class Config:
             report_type=cls._parse_report_type(os.getenv('REPORT_TYPE', 'simple')),
             report_language=cls._parse_report_language(report_language_raw),
             report_summary_only=os.getenv('REPORT_SUMMARY_ONLY', 'false').lower() == 'true',
+            trading_mode=parse_env_bool(os.getenv('TRADING_MODE'), default=False),
+            analysis_trigger_mode=os.getenv('ANALYSIS_TRIGGER_MODE', 'manual').strip(),
+            daily_recommendation_count=parse_env_int(os.getenv('DAILY_RECOMMENDATION_COUNT'), 5, field_name='DAILY_RECOMMENDATION_COUNT', minimum=1, maximum=5),
+            daily_recommendation_preferred_price=parse_env_float(os.getenv('DAILY_RECOMMENDATION_PREFERRED_PRICE'), 10.0, field_name='DAILY_RECOMMENDATION_PREFERRED_PRICE', minimum=0.01),
             report_show_llm_model=report_show_llm_model,
             report_templates_dir=os.getenv('REPORT_TEMPLATES_DIR', 'templates'),
             report_renderer_enabled=os.getenv('REPORT_RENDERER_ENABLED', 'false').lower() == 'true',
@@ -2470,7 +2479,7 @@ class Config:
             ),
             fundamental_fetch_timeout_seconds=parse_env_float(
                 os.getenv('FUNDAMENTAL_FETCH_TIMEOUT_SECONDS'),
-                8.0,
+                10.0,
                 field_name='FUNDAMENTAL_FETCH_TIMEOUT_SECONDS',
                 minimum=0.0,
             ),

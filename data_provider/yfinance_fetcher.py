@@ -364,32 +364,63 @@ class YfinanceFetcher(BaseFetcher):
             行情字典，失败时返回 None
         """
         ticker = yf.Ticker(yf_code)
-        # 取近两日数据以计算涨跌幅
-        hist = ticker.history(period='2d')
+        # A two-day window can contain only Monday's bar. Use a standard five-
+        # day window and recover once from a month if the previous bar is absent.
+        hist = ticker.history(period='5d')
+
+        def clean(frame):
+            if frame is None or frame.empty or "Close" not in frame:
+                return pd.DataFrame()
+            frame = frame.copy()
+            frame.index = pd.to_datetime(frame.index, errors="coerce")
+            frame = frame.loc[frame.index.notna()]
+            close = pd.to_numeric(frame["Close"], errors="coerce")
+            frame = frame.loc[close.gt(0) & close.lt(float("inf"))]
+            return frame.loc[~frame.index.duplicated(keep="last")].sort_index()
+
+        hist = clean(hist)
         if hist.empty:
             return None
+        if len(hist) < 2:
+            try:
+                extended = clean(ticker.history(period='1mo'))
+                # Replace the entire frame only when it represents the same
+                # latest session. Never borrow a prior close from a stale frame.
+                if len(extended) >= 2 and extended.index[-1].date() == hist.index[-1].date():
+                    hist = extended
+                logger.info("Index history recovery code=%s rows=%d previous_available=%s",
+                            return_code, len(hist), len(hist) >= 2)
+            except Exception as exc:
+                logger.info("Index history recovery code=%s failed error_type=%s", return_code, type(exc).__name__)
         today_row = hist.iloc[-1]
-        prev_row = hist.iloc[-2] if len(hist) > 1 else today_row
-        price = float(today_row['Close'])
-        prev_close = float(prev_row['Close'])
-        change = price - prev_close
-        change_pct = (change / prev_close) * 100 if prev_close else 0
-        high = float(today_row['High'])
-        low = float(today_row['Low'])
+        prev_row = hist.iloc[-2] if len(hist) > 1 else None
+        price = _safe_float(today_row.get('Close'))
+        prev_close = _safe_float(prev_row.get('Close')) if prev_row is not None else None
+        change = price - prev_close if prev_close is not None else None
+        change_pct = (change / prev_close) * 100 if prev_close else None
+        high = _safe_float(today_row.get('High'))
+        low = _safe_float(today_row.get('Low'))
         # 振幅 = (最高 - 最低) / 昨收 * 100
-        amplitude = ((high - low) / prev_close * 100) if prev_close else 0
+        amplitude = ((high - low) / prev_close * 100) if prev_close and high is not None and low is not None and high >= low > 0 else None
+        logger.info("Index history code=%s rows=%d latest=%s prior=%s missing=%s", return_code, len(hist),
+                    pd.Timestamp(hist.index[-1]).date().isoformat(),
+                    pd.Timestamp(hist.index[-2]).date().isoformat() if len(hist) >= 2 else None,
+                    [key for key, value in (("prev_close", prev_close), ("change_pct", change_pct)) if value is None])
         return {
             'code': return_code,
+            'quote_date': pd.Timestamp(hist.index[-1]).date().isoformat(),
+            'snapshot_kind': 'daily_close',
+            'source': 'yfinance',
             'name': name,
             'current': price,
             'change': change,
             'change_pct': change_pct,
-            'open': float(today_row['Open']),
+            'open': _safe_float(today_row.get('Open')),
             'high': high,
             'low': low,
             'prev_close': prev_close,
-            'volume': float(today_row['Volume']),
-            'amount': 0.0,  # Yahoo Finance 不提供准确成交额
+            'volume': _safe_float(today_row.get('Volume')),
+            'amount': None,  # Yahoo Finance 不提供准确成交额
             'amplitude': amplitude,
         }
 

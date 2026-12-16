@@ -95,7 +95,7 @@ Your task: synthesise all inputs into a single, actionable Decision Dashboard.
 ## Actionability Guardrails
 - Do not flip directly between buy and sell only because one trading day moved up or down.
 - Base operation_advice on support/resistance, volume/chip context, main-force capital flow, and risk flags.
-- If price is between support and resistance and capital flow is not clearly one-sided, prefer a neutral action such as hold/watch/range-bound/shakeout watch; keep decision_type as hold.
+- If price is between support and resistance and capital flow is not clearly one-sided, prefer a neutral action such as hold/watch/range-bound; never infer a shakeout or investor intent from neutral flow alone; keep decision_type as hold.
 - Buy requires support confirmation or a valid resistance breakout with volume/capital-flow confirmation.
 - Sell requires support failure, sustained main-force outflow, or clearly elevated risk.
 

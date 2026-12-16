@@ -1924,8 +1924,8 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
             news_strategy_profile="medium",  # min(7,3)=3
         )
         mock_search.side_effect = [
-            _response([_result("old", old), _result("fresh", fresh)]),
-            _response([_result("analysis_unknown", None), _result("analysis_dated", analysis_text)]),
+            _response([_result("old", old, snippet="贵州茅台600519发布公司公告"), _result("fresh", fresh, snippet="贵州茅台600519发布公司公告")]),
+            _response([_result("analysis_unknown", None, snippet="贵州茅台600519发布公司公告"), _result("analysis_dated", analysis_text, snippet="贵州茅台600519发布公司公告")]),
         ]
         with patch("src.search_service.time.sleep"):
             intel = service.search_comprehensive_intel(
@@ -2073,9 +2073,9 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
             news_strategy_profile="short",
         )
         mock_search.side_effect = [
-            _response([_result("latest_news", fresh_text)]),
-            _response([_result("market_analysis_unknown", None)]),
-            _response([_result("risk_unknown", None)]),
+            _response([_result("latest_news", fresh_text, snippet="贵州茅台600519发布公司公告")]),
+            _response([_result("market_analysis_unknown", None, snippet="贵州茅台600519发布公司公告")]),
+            _response([_result("risk_unknown", None, snippet="贵州茅台600519发布公司公告")]),
         ]
 
         with patch("src.search_service.time.sleep"):
@@ -2100,10 +2100,10 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
             news_strategy_profile="short",
         )
         mock_search.side_effect = [
-            _response([_result("latest_news", fresh_text)]),
-            _response([_result("market_analysis", None)]),
-            _response([_result("risk_check", fresh_text)]),
-            _response([_result("announcement_item", fresh_text)]),
+            _response([_result("latest_news", fresh_text, snippet="贵州茅台600519发布公司公告")]),
+            _response([_result("market_analysis", None, snippet="贵州茅台600519发布公司公告")]),
+            _response([_result("risk_check", fresh_text, snippet="贵州茅台600519发布公司公告")]),
+            _response([_result("announcement_item", fresh_text, snippet="贵州茅台600519发布公司公告")]),
         ]
 
         with patch("src.search_service.time.sleep"):
@@ -2130,10 +2130,10 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
             news_strategy_profile="short",
         )
         mock_search.side_effect = [
-            _response([_result("latest_news", fresh_text)]),
-            _response([_result("market_analysis", None)]),
-            _response([_result("risk_check", fresh_text)]),
-            _response([_result("old_announcement", old), _result("fresh_announcement", fresh_text)]),
+            _response([_result("latest_news", fresh_text, snippet="贵州茅台600519发布公司公告")]),
+            _response([_result("market_analysis", None, snippet="贵州茅台600519发布公司公告")]),
+            _response([_result("risk_check", fresh_text, snippet="贵州茅台600519发布公司公告")]),
+            _response([_result("old_announcement", old, snippet="贵州茅台600519发布公司公告"), _result("fresh_announcement", fresh_text, snippet="贵州茅台600519发布公司公告")]),
         ]
 
         with patch("src.search_service.time.sleep"):

@@ -146,7 +146,8 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
             "error": response.error_message,
         }
 
-    record_news_evidence(len(response.results))
+    from src.search_service import collect_news_sources
+    record_news_evidence(len(response.results), collect_news_sources({"latest_news": response}, max_results_per_dimension=None))
 
     _persist_news_response(
         stock_code=stock_code,
@@ -255,7 +256,8 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
                 ],
             }
 
-    record_news_evidence(evidence_count)
+    from src.search_service import collect_news_sources
+    record_news_evidence(evidence_count, collect_news_sources(intel_results))
 
     return {
         "report": report,

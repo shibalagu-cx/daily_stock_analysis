@@ -95,7 +95,10 @@ class TestFundamentalContext(unittest.TestCase):
                     patch.object(manager, "get_board_context", return_value=block):
                 manager.get_fundamental_context("600519", **({"realtime_quote": None} if reuse else {}))
             budgets.append(flow.call_args.kwargs["budget_seconds"])
-            self.assertEqual(fetch_bundle.call_count, int(reuse))
+            self.assertEqual(fetch_bundle.call_count, 2 * int(reuse))
+            if reuse:
+                self.assertTrue(fetch_bundle.call_args_list[0].kwargs["financial_only"])
+                self.assertTrue(fetch_bundle.call_args_list[1].kwargs["supplemental_only"])
         self.assertEqual(budgets[0], 0)
         self.assertGreater(budgets[1], 0)
 

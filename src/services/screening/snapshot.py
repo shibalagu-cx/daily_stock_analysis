@@ -13,7 +13,7 @@ import os
 import random
 import threading
 import time
-from datetime import date, datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -101,6 +101,9 @@ def fetch_snapshot_with_fallback(
             continue
         try:
             df = fetch_cn_snapshot(source)
+            if df.attrs.get("stale"):
+                errors.append(f"{source}: stale snapshot")
+                continue
             if not df.empty:
                 missing = _missing_required_columns(df, required)
                 if missing:
@@ -478,12 +481,10 @@ def _fetch_sina() -> pd.DataFrame:
     sources.
     """
     url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
-    page = 1
     # Sina caps this endpoint at 100 rows. Use the cap to reduce full-market
     # pagination round trips without changing the response contract.
     page_size = 100
-    all_items = []
-    while True:
+    def fetch_page(page):
         resp = requests.get(
             url,
             params={
@@ -505,15 +506,35 @@ def _fetch_sina() -> pd.DataFrame:
         items = resp.json()
         if not isinstance(items, list):
             raise RuntimeError("sina snapshot returned malformed data")
-        if not items:
-            break
-        all_items.extend(items)
-        if len(items) < page_size:
-            break
-        page += 1
+        return items
+
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic
+    deadline = monotonic() + (_snapshot_call_timeout_seconds() or float("inf"))
+    all_items = fetch_page(1)
+    if len(all_items) == page_size:
+        # Keep page order and discard the entire snapshot on any missing page.
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for first in range(2, 122, 3):
+                if monotonic() >= deadline:
+                    raise TimeoutError("Sina pagination deadline reached")
+                pages = list(pool.map(fetch_page, range(first, first + 3)))
+                for index, items in enumerate(pages):
+                    all_items.extend(items)
+                    if len(items) < page_size:
+                        if any(pages[index + 1:]):
+                            raise RuntimeError("Sina pagination gap")
+                        break
+                else:
+                    continue
+                break
+            else:
+                raise RuntimeError("Sina pagination did not terminate")
     if not all_items:
         raise RuntimeError("sina returned empty data")
     df = pd.DataFrame(all_items)
+    if "code" not in df or df["code"].duplicated().any():
+        raise RuntimeError("Sina snapshot has missing or overlapping page identities")
     for col in ("mktcap", "nmc"):
         if col in df.columns:
             # Sina exposes market caps in ten-thousand yuan; normalize to yuan.
@@ -624,7 +645,15 @@ def _float_env(name: str, default: float) -> float:
     return float(value) if value else float(default)
 
 
-def _fetch_tushare() -> pd.DataFrame:
+def fetch_selection_tushare(completed, previous, required):
+    """Only candidate discovery may nominate from one earlier completed session."""
+    frame = _call_snapshot_wrapper(lambda: _fetch_tushare(completed, previous), source="tushare")
+    if frame.empty or _missing_required_columns(frame, required):
+        raise ValueError("Daily screening snapshot lacks required columns")
+    return frame
+
+
+def _fetch_tushare(completed=None, previous=None) -> pd.DataFrame:
     """Fetch latest available A-share snapshot via Tushare Pro.
 
     Tushare is not a real-time source here. It is used as a resilient fallback
@@ -641,27 +670,40 @@ def _fetch_tushare() -> pd.DataFrame:
 
     pro = ts.pro_api(token)
     _configure_tushare_client(pro, token=token)
-    trade_date = _resolve_tushare_trade_date(pro)
-    daily = pro.daily(
-        trade_date=trade_date,
-        fields="ts_code,trade_date,close,pct_chg,amount",
-    )
-    daily_basic = pro.daily_basic(
-        trade_date=trade_date,
-        fields="ts_code,turnover_rate,volume_ratio,pe,pb,total_mv,circ_mv",
-    )
-    stock_basic = pro.stock_basic(
-        exchange="",
-        list_status="L",
-        fields="ts_code,symbol,name,industry",
-    )
+    explicit = os.getenv("TUSHARE_TRADE_DATE", "").strip()
+    dates = [explicit or completed or _resolve_tushare_trade_date(pro)]
+    if previous and completed and not explicit and previous < completed:
+        dates.append(previous)
+    for day in dates:
+        daily = pro.daily(trade_date=day, fields="ts_code,trade_date,close,pct_chg,amount")
+        daily_basic = None
+        if daily is not None and not daily.empty:
+            daily_basic = pro.daily_basic(
+                trade_date=day, fields="ts_code,trade_date,turnover_rate,volume_ratio,pe,pb,total_mv,circ_mv",
+            )
+            if daily_basic is not None and not daily_basic.empty:
+                break
+        logger.warning("Tushare screening daily or valuation unavailable session=%s", day)
+    trade_date = day
 
     if daily is None or daily.empty:
         raise RuntimeError(f"tushare daily returned empty data for {trade_date}")
     if daily_basic is None or daily_basic.empty:
         raise RuntimeError(f"tushare daily_basic returned empty data for {trade_date}")
 
-    return _prepare_tushare_snapshot(daily, daily_basic, stock_basic)
+    if completed:
+        for table in (daily, daily_basic):
+            if "trade_date" not in table or not table["trade_date"].astype(str).eq(trade_date).all():
+                raise ValueError("Snapshot date missing or stale")
+    stock_basic = pro.stock_basic(
+        exchange="",
+        list_status="L",
+        fields="ts_code,symbol,name,industry",
+    )
+    frame = _prepare_tushare_snapshot(daily, daily_basic, stock_basic)
+    if completed and not explicit and trade_date == previous:
+        frame.attrs["prior_session"] = previous
+    return frame
 
 
 def _configure_tushare_client(pro: object, *, token: str) -> None:
@@ -687,18 +729,36 @@ def _resolve_tushare_trade_date(pro) -> str:
     if explicit:
         return explicit
 
-    end = date.today()
+    from src.core.trading_calendar import get_market_now
+    now = get_market_now("cn")
+    end = now.date() - timedelta(days=int(now.hour < 15))
     start = end - timedelta(days=30)
-    calendar = pro.trade_cal(
-        exchange="",
-        start_date=start.strftime("%Y%m%d"),
-        end_date=end.strftime("%Y%m%d"),
-        is_open="1",
-        fields="cal_date,is_open",
-    )
-    if calendar is None or calendar.empty or "cal_date" not in calendar.columns:
-        raise RuntimeError("tushare trade_cal returned no open trading days")
-    return str(calendar["cal_date"].max())
+    try:
+        calendar = pro.trade_cal(
+            exchange="",
+            start_date=start.strftime("%Y%m%d"),
+            end_date=end.strftime("%Y%m%d"),
+            is_open="1",
+            fields="cal_date,is_open",
+        )
+        if calendar is None or calendar.empty or "cal_date" not in calendar.columns:
+            raise RuntimeError("tushare trade_cal returned no open trading days")
+    except Exception as exc:
+        from src.core.trading_calendar import resolve_historical_daily_bar_date
+        phase = "premarket" if now.hour < 15 else "postmarket"
+        local = (resolve_historical_daily_bar_date("cn", now.date(), phase)
+                 or resolve_historical_daily_bar_date("cn", now.date(), "non_trading"))
+        if not local or local > end:
+            raise RuntimeError("Cannot resolve completed CN session") from exc
+        logger.warning("Tushare calendar unavailable (%s), using local session %s", type(exc).__name__, local)
+        return local.strftime("%Y%m%d")
+    days = calendar["cal_date"].astype(str)
+    valid = days.str.fullmatch(r"[0-9]{8}") & days.le(end.strftime("%Y%m%d"))
+    if "is_open" in calendar:
+        valid &= pd.to_numeric(calendar["is_open"], errors="coerce").eq(1)
+    if not valid.any():
+        raise RuntimeError("No completed Tushare session")
+    return days[valid].max()
 
 
 def _prepare_tushare_snapshot(
@@ -707,7 +767,10 @@ def _prepare_tushare_snapshot(
     stock_basic: pd.DataFrame | None,
 ) -> pd.DataFrame:
     """Join and unit-normalize Tushare tables into the common snapshot schema."""
-    merged = daily.merge(daily_basic, on="ts_code", how="left")
+    keys = ["ts_code"]
+    if "trade_date" in daily and "trade_date" in daily_basic:
+        keys.append("trade_date")
+    merged = daily.merge(daily_basic, on=keys, how="left")
     if stock_basic is not None and not stock_basic.empty:
         merged = merged.merge(stock_basic, on="ts_code", how="left")
     if "symbol" not in merged.columns:

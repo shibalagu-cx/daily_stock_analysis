@@ -45,6 +45,8 @@ def _make_realtime_quote(
     change_pct: float = 0.96,
     **overrides,
 ) -> UnifiedRealtimeQuote:
+    overrides.setdefault("quote_date", "2026-11-27")
+    overrides.setdefault("provider_timestamp", "2026-11-27T10:00:00+00:00")
     return UnifiedRealtimeQuote(
         code="600519",
         name="贵州茅台",
@@ -176,8 +178,8 @@ class TestAugmentHistoricalWithRealtime(unittest.TestCase):
     def test_appends_row_when_last_date_before_today(
         self, _mock_market, _mock_open, mock_now
     ) -> None:
-        today = date.today()
-        # 固定市场时钟为 UTC 当日，使 pipeline 的 market_today 等于 date.today()，
+        today = date(2026, 11, 27)
+        # 固定市场时钟及 provider 交易日，避免测试依赖运行日期，
         # 不受 get_market_now 通常使用的市场时区影响（例如 CST=UTC+8）。
         mock_now.return_value = datetime(
             today.year, today.month, today.day, 10, 0, tzinfo=timezone.utc
@@ -196,7 +198,7 @@ class TestAugmentHistoricalWithRealtime(unittest.TestCase):
     def test_updates_last_row_when_last_date_is_today(
         self, _mock_market, _mock_open, mock_now
     ) -> None:
-        today = date.today()
+        today = date(2026, 11, 27)
         # 固定市场时钟为当日，使 last_date >= market_today，从而更新最后一行而不是追加。
         # 这可以避免 CI 在 CST 收盘后运行时出现日期边界偏移。
         mock_now.return_value = datetime(
@@ -245,8 +247,8 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
     def test_today_overridden_when_realtime_and_trend_exist(
         self, _mock_market, mock_now
     ) -> None:
-        today = date.today()
-        # 固定市场时钟，使 _enhance_context 设置 enhanced['date'] == date.today().isoformat()，
+        today = date(2026, 11, 27)
+        # 固定市场时钟及 provider 交易日，检查同交易日覆盖，
         # 不受 get_market_now 通常使用的市场时区影响（例如 CST=UTC+8）。
         mock_now.return_value = datetime(
             today.year, today.month, today.day, 10, 0, tzinfo=timezone.utc
@@ -285,7 +287,7 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
     def test_tencent_688691_volume_change_ratio_uses_normalized_share_volume(
         self, _mock_market, mock_now
     ) -> None:
-        today = date.today()
+        today = date(2026, 11, 27)
         mock_now.return_value = datetime(
             today.year, today.month, today.day, 10, 0, tzinfo=timezone.utc
         )
@@ -302,6 +304,8 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             "yesterday": {"close": 128.46, "volume": 19512753},
         }
         quote = UnifiedRealtimeQuote(
+            quote_date=today.isoformat(),
+            provider_timestamp=mock_now.return_value.isoformat(),
             code="688691",
             name="灿芯股份",
             source=RealtimeSource.TENCENT,
@@ -338,7 +342,7 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
     def test_realtime_metadata_and_partial_estimated_fields_are_propagated(
         self, _mock_market, mock_now
     ) -> None:
-        today = date.today()
+        today = date(2026, 11, 27)
         mock_now.return_value = datetime(
             today.year, today.month, today.day, 10, 0, tzinfo=timezone.utc
         )
@@ -356,8 +360,8 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
         quote = _make_realtime_quote(
             price=15.72,
             amount=None,
-            fetched_at="2026-05-31T10:00:05+00:00",
-            provider_timestamp="2026-05-31T10:00:00+00:00",
+            fetched_at="2026-11-27T10:00:05+00:00",
+            provider_timestamp="2026-11-27T10:00:00+00:00",
             is_stale=False,
             stale_seconds=5,
             fallback_from="efinance",
@@ -380,8 +384,8 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
         )
 
         self.assertEqual(enhanced["realtime"]["source"], "tencent")
-        self.assertEqual(enhanced["realtime"]["fetched_at"], "2026-05-31T10:00:05+00:00")
-        self.assertEqual(enhanced["realtime"]["provider_timestamp"], "2026-05-31T10:00:00+00:00")
+        self.assertEqual(enhanced["realtime"]["fetched_at"], "2026-11-27T10:00:05+00:00")
+        self.assertEqual(enhanced["realtime"]["provider_timestamp"], "2026-11-27T10:00:00+00:00")
         self.assertIs(enhanced["realtime"]["is_stale"], False)
         self.assertEqual(enhanced["realtime"]["stale_seconds"], 5)
         self.assertEqual(enhanced["realtime"]["fallback_from"], "efinance")
@@ -391,8 +395,8 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             enhanced["today"]["estimated_fields"],
             ["close", "open", "high", "low", "ma5", "ma10", "ma20", "volume", "pct_chg"],
         )
-        self.assertEqual(enhanced["today"]["fetched_at"], "2026-05-31T10:00:05+00:00")
-        self.assertEqual(enhanced["today"]["provider_timestamp"], "2026-05-31T10:00:00+00:00")
+        self.assertEqual(enhanced["today"]["fetched_at"], "2026-11-27T10:00:05+00:00")
+        self.assertEqual(enhanced["today"]["provider_timestamp"], "2026-11-27T10:00:00+00:00")
         self.assertEqual(enhanced["today"]["fallback_from"], "efinance")
         self.assertNotIn("amount", enhanced["today"])
         self.assertNotIn("dataSource", enhanced["today"])
@@ -402,7 +406,7 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
     def test_realtime_today_does_not_backfill_historical_amount_or_source(
         self, _mock_market, mock_now
     ) -> None:
-        today = date.today()
+        today = date(2026, 11, 27)
         mock_now.return_value = datetime(
             today.year, today.month, today.day, 10, 0, tzinfo=timezone.utc
         )
@@ -543,7 +547,8 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
         self.assertEqual(enhanced["yesterday"]["date"], "2026-11-12")
         self.assertEqual(enhanced["yesterday"]["close"], 208000.0)
         self.assertEqual(enhanced["price_change_ratio"], -0.12)
-        self.assertEqual(enhanced["volume_change_ratio"], 0.45)
+        self.assertIsNone(enhanced["volume_change_ratio"])
+        self.assertEqual(enhanced["volume_comparison_basis"], "intraday_partial")
 
         snapshot = GeminiAnalyzer.__new__(GeminiAnalyzer)._build_market_snapshot(enhanced)
         self.assertEqual(snapshot["prev_close"], "208000.00")
@@ -623,10 +628,10 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
                 market_phase_context=phase,
             )
 
-        self.assertEqual(enhanced["yesterday"]["date"], "2026-11-12")
-        self.assertEqual(enhanced["price_change_ratio"], -0.12)
-        self.assertEqual(enhanced["volume_change_ratio"], 0.45)
-        self.assertEqual(enhanced["today"]["pct_chg"], -0.12)
+        # A history date alone carries no intraday provider time.
+        self.assertEqual(enhanced["yesterday"], self._kr_005930_context()["yesterday"])
+        self.assertNotIn("price_change_ratio", enhanced)
+        self.assertNotIn("volume_change_ratio", enhanced)
 
     def test_yfinance_recomputes_derived_indicators_after_history_override(self) -> None:
         ticker = MagicMock()
@@ -756,8 +761,10 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             )
 
         self.assertEqual(enhanced["yesterday"]["date"], "2026-11-11")
-        self.assertAlmostEqual(enhanced["price_change_ratio"], 0.97, places=2)
-        self.assertAlmostEqual(enhanced["volume_change_ratio"], 1.21, places=2)
+        self.assertEqual(enhanced["today"]["date"], "2026-11-12")
+        self.assertEqual(enhanced["today"]["close"], 208000.0)
+        self.assertNotIn("price_change_ratio", enhanced)
+        self.assertNotIn("volume_change_ratio", enhanced)
 
     def test_session_shift_requires_matching_market_date_evidence(self) -> None:
         now = datetime(2026, 11, 13, 14, 28, tzinfo=ZoneInfo("Asia/Seoul"))
@@ -768,10 +775,12 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             ("2026-11-13-not-a-timestamp", False),
             ("2026-11-12T15:30:00+09:00", False),
             ("2026-11-14T15:30:00+09:00", False),
-            ("2026-11-13", True),
-            (date(2026, 11, 13), True),
-            (datetime(2026, 11, 13, 1, tzinfo=timezone.utc), True),
-            ("2026-11-12T23:30:00Z", True),
+            ("2026-11-13", False),
+            (date(2026, 11, 13), False),
+            (datetime(2026, 11, 13, 1, tzinfo=timezone.utc), False),
+            ("2026-11-12T23:30:00Z", False),
+            ("2026-11-13T05:27:00Z", True),
+            (now, True),
         ]
         for timestamp, shifts in cases:
             with self.subTest(timestamp=timestamp), \
@@ -786,7 +795,7 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
                 self.assertEqual(enhanced["yesterday"]["date"],
                                  "2026-11-12" if shifts else "2026-11-11")
 
-    def test_intraday_open_fallback_uses_shifted_yesterday_close(self) -> None:
+    def test_intraday_missing_open_is_not_filled_with_yesterday_close(self) -> None:
         now = datetime(2026, 11, 13, 14, 28, tzinfo=ZoneInfo("Asia/Seoul"))
         phase = build_market_phase_context(market="kr", current_time=now).to_dict()
         stored_context = self._kr_005930_context()
@@ -804,7 +813,7 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
                 market_phase_context=phase,
             )
 
-        self.assertEqual(enhanced["today"]["open"], 208000.0)
+        self.assertIsNone(enhanced["today"]["open"])
         self.assertEqual(enhanced["yesterday"]["date"], "2026-11-12")
 
     def test_missing_or_invalid_quote_time_keeps_baseline_despite_price_changes(self) -> None:
@@ -883,8 +892,8 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
                         )
 
                     self.assertEqual(enhanced["yesterday"], context["yesterday"])
-                    self.assertEqual(enhanced["price_change_ratio"], 10.0)
-                    self.assertEqual(enhanced["volume_change_ratio"], 1.25)
+                    self.assertNotIn("price_change_ratio", enhanced)
+                    self.assertNotIn("volume_change_ratio", enhanced)
                     snapshot = GeminiAnalyzer.__new__(GeminiAnalyzer)._build_market_snapshot(enhanced)
                     self.assertEqual(snapshot["prev_close"], "100.00")
                     self.assertEqual(snapshot["change_amount"], "10.00")

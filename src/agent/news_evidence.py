@@ -30,8 +30,9 @@ class NewsEvidenceAccumulator:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._total = 0
+        self._sources = {}
 
-    def record(self, count: int) -> None:
+    def record(self, count: int, sources=None) -> None:
         """记录一次搜索工具真实返回的条数；零命中也必须记录（记 0）。"""
         try:
             value = int(count)
@@ -41,6 +42,13 @@ class NewsEvidenceAccumulator:
             value = 0
         with self._lock:
             self._total += value
+            for source in sources or []:
+                self._sources.setdefault(source["url"], dict(source))
+
+    @property
+    def sources(self) -> list:
+        with self._lock:
+            return [dict(source) for source in self._sources.values()]
 
     @property
     def total(self) -> int:
@@ -86,7 +94,7 @@ def reset_news_evidence_scope(token: Optional[Token]) -> None:
         logger.warning("news evidence scope reset failed: %s", exc)
 
 
-def record_news_evidence(count: int) -> None:
+def record_news_evidence(count: int, sources=None) -> None:
     """供 Agent 搜索工具调用。
 
     没有活动作用域时静默忽略：非 Agent 路径自己直接维护计数，工具也可能在
@@ -96,4 +104,4 @@ def record_news_evidence(count: int) -> None:
     accumulator = _CURRENT_ACCUMULATOR.get()
     if accumulator is None:
         return
-    accumulator.record(count)
+    accumulator.record(count, sources)

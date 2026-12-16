@@ -1,0 +1,25 @@
+name: Analysis schedule diagnostics
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7 2,12 * * 1-5'  # Beijing 10:07 / 20:07, read-only inspection.
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Inspect scheduled analysis runs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python scripts/check_analysis_schedule.py

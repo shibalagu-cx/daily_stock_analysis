@@ -145,7 +145,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
         self.assertIn("可操作性与稳定性约束", prompt)
         self.assertIn("不得仅因为单日涨跌", prompt)
         self.assertIn("支撑/压力位", prompt)
-        self.assertIn("洗盘观察", prompt)
+        self.assertIn("不得据此推断主力洗盘意图", prompt)
 
     def test_analysis_prompt_score_scale_splits_reduce_and_sell_bands(self) -> None:
         for legacy in (False, True):
@@ -230,7 +230,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
         self.assertIn("主力净流入", prompt)
         self.assertIn("-1200000", prompt)
         self.assertIn("接近压力且主力流出时不得追买", prompt)
-        self.assertIn("洗盘观察", prompt)
+        self.assertIn("不推断主力意图", prompt)
 
     def test_prompt_prefers_context_news_window_days(self) -> None:
         with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):

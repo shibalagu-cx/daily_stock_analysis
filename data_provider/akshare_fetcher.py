@@ -24,9 +24,11 @@ AkshareFetcher - 主数据源 (Priority 1)
 """
 
 import logging
+import math
 import multiprocessing
 import os
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -50,7 +52,7 @@ from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS,
 from .realtime_types import (
     UnifiedRealtimeQuote, ChipDistribution, RealtimeSource,
     get_realtime_circuit_breaker, get_chip_circuit_breaker,
-    safe_float, safe_int  # 使用统一的类型转换函数
+    safe_float, safe_int, provider_session_metadata, market_stats_metadata, CN_MAIN_INDICES  # 使用统一的类型转换函数
 )
 from .us_index_mapping import is_us_index_code, is_us_stock_code
 
@@ -207,6 +209,120 @@ def _parse_tencent_amount(fields: List[str]) -> Optional[float]:
 
     amount_wan = safe_float(fields[37]) if len(fields) > 37 and fields[37] else None
     return amount_wan * 10000 if amount_wan is not None else None
+
+
+def parse_sina_quote(stock_code: str, fields: List[str]) -> UnifiedRealtimeQuote:
+    """Decode the existing sina payload for stocks and explicit index symbols."""
+    if len(fields) < 32:
+        raise ValueError("Insufficient quote fields")
+    # 新浪数据字段顺序：
+    # 0:名称 1:今开 2:昨收 3:最新价 4:最高 5:最低 6:买一价 7:卖一价
+    # 8:成交量(股) 9:成交额(元) ... 30:日期 31:时间
+    # 使用 realtime_types.py 中的统一转换函数
+    price = safe_float(fields[3])
+    pre_close = safe_float(fields[2])
+    change_pct = None
+    change_amount = None
+    if price and pre_close and pre_close > 0:
+        change_amount = price - pre_close
+        change_pct = (change_amount / pre_close) * 100
+
+    quote = UnifiedRealtimeQuote(
+        code=stock_code,
+        name=fields[0],
+        source=RealtimeSource.AKSHARE_SINA,
+        **provider_session_metadata(
+            date_value=fields[30] if len(fields) > 30 else None,
+            time_value=fields[31] if len(fields) > 31 else None,
+        ),
+        price=price,
+        change_pct=change_pct,
+        change_amount=change_amount,
+        volume=safe_int(fields[8]),  # 成交量（股）
+        amount=safe_float(fields[9]),  # 成交额（元）
+        open_price=safe_float(fields[1]),
+        high=safe_float(fields[4]),
+        low=safe_float(fields[5]),
+        pre_close=pre_close,
+    )
+    return quote
+
+
+def parse_tencent_quote(stock_code: str, fields: List[str]) -> UnifiedRealtimeQuote:
+    """Decode the existing tencent payload for stocks and explicit index symbols."""
+    if len(fields) < 45:
+        raise ValueError("Insufficient quote fields")
+    # 腾讯数据字段顺序（完整）：
+    # 1:名称 2:代码 3:最新价 4:昨收 5:今开 6:成交量 7:外盘 8:内盘
+    # 9-28:买卖五档 30:时间戳 31:涨跌额 32:涨跌幅(%) 33:最高 34:最低 35:收盘/成交量/成交额
+    # 36:成交量(口径随 payload 变化) 37:成交额(万) 38:换手率(%) 39:市盈率 43:振幅(%)
+    # 44:流通市值(亿) 45:总市值(亿) 46:市净率 47:涨停价 48:跌停价 49:量比
+    # 使用 realtime_types.py 中的统一转换函数
+    amount = _parse_tencent_amount(fields)
+    quote = UnifiedRealtimeQuote(
+        code=stock_code,
+        name=fields[1] if len(fields) > 1 else "",
+        source=RealtimeSource.TENCENT,
+        **provider_session_metadata(timestamp_value=fields[30]),
+        price=safe_float(fields[3]),
+        change_pct=safe_float(fields[32]),
+        change_amount=safe_float(fields[31]) if len(fields) > 31 else None,
+        volume=_normalize_tencent_volume(fields),
+        amount=amount,
+        open_price=safe_float(fields[5]),
+        high=safe_float(fields[33]) if len(fields) > 33 else None,  # 修正：字段 33 是最高价
+        low=safe_float(fields[34]) if len(fields) > 34 else None,  # 修正：字段 34 是最低价
+        pre_close=safe_float(fields[4]),
+        turnover_rate=safe_float(fields[38]) if len(fields) > 38 else None,
+        amplitude=safe_float(fields[43]) if len(fields) > 43 else None,
+        volume_ratio=safe_float(fields[49]) if len(fields) > 49 else None,  # 量比
+        pe_ratio=safe_float(fields[39]) if len(fields) > 39 else None,  # 市盈率
+        pb_ratio=safe_float(fields[46]) if len(fields) > 46 else None,  # 市净率
+        circ_mv=mv * 100000000 if len(fields) > 44 and (mv := safe_float(fields[44])) is not None else None,
+        total_mv=mv * 100000000 if len(fields) > 45 and (mv := safe_float(fields[45])) is not None else None,
+    )
+    return quote
+
+
+def fetch_main_index_quotes(source: str) -> List[Dict[str, Any]]:
+    """Batch the six explicit CN symbols using the same decoders as stock quotes."""
+    if source not in {"sina", "tencent"}:
+        raise ValueError("Unsupported direct index feed")
+    endpoint = (f"https://{SINA_REALTIME_ENDPOINT}=" if source == "sina"
+                else f"https://{TENCENT_REALTIME_ENDPOINT}=")
+    try:
+        response = requests.get(endpoint + ",".join(CN_MAIN_INDICES),
+            headers={"Referer": "https://finance.sina.com.cn" if source == "sina" else "https://finance.qq.com",
+                     "User-Agent": USER_AGENTS[0]}, timeout=(1, 2))
+        response.raise_for_status()
+        response.encoding = "gbk"
+        pattern = r'(?:var\s+)?hq_str_((?:sh|sz)\d{6})="([^"\r\n]*)"' if source == "sina" else r'v_((?:sh|sz)\d{6})="([^"\r\n]*)"'
+        results = []
+        seen = set()
+        for symbol, payload in re.findall(pattern, response.text):
+            if symbol not in CN_MAIN_INDICES or symbol in seen:
+                continue
+            fields = payload.split("," if source == "sina" else "~")
+            if source == "tencent" and (len(fields) < 3 or fields[2].strip() != symbol[2:]):
+                continue
+            try:
+                quote = (parse_sina_quote if source == "sina" else parse_tencent_quote)(symbol, fields)
+            except (ValueError, TypeError, IndexError):
+                continue
+            if quote.price is None or not math.isfinite(quote.price) or quote.price <= 0:
+                continue
+            seen.add(symbol)
+            results.append({"code": symbol, "name": CN_MAIN_INDICES[symbol], "source": source,
+                "quote_date": quote.quote_date, "provider_timestamp": quote.provider_timestamp,
+                "snapshot_kind": "realtime", "current": quote.price, "prev_close": quote.pre_close,
+                "change": quote.change_amount, "change_pct": quote.change_pct, "open": quote.open_price,
+                "high": quote.high, "low": quote.low, "volume": quote.volume, "amount": quote.amount,
+                "amplitude": quote.amplitude})
+        logger.info("Direct index batch source=%s rows=%d", source, len(results))
+        return results
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        logger.warning("Direct index batch source=%s failed error_type=%s", source, type(exc).__name__)
+        return []
 
 
 def is_hk_stock_code(stock_code: str) -> bool:
@@ -1355,33 +1471,8 @@ class AkshareFetcher(BaseFetcher):
             
             circuit_breaker.record_success(source_key)
             
-            # 新浪数据字段顺序：
-            # 0:名称 1:今开 2:昨收 3:最新价 4:最高 5:最低 6:买一价 7:卖一价
-            # 8:成交量(股) 9:成交额(元) ... 30:日期 31:时间
-            # 使用 realtime_types.py 中的统一转换函数
-            price = safe_float(fields[3])
-            pre_close = safe_float(fields[2])
-            change_pct = None
-            change_amount = None
-            if price and pre_close and pre_close > 0:
-                change_amount = price - pre_close
-                change_pct = (change_amount / pre_close) * 100
-            
-            quote = UnifiedRealtimeQuote(
-                code=stock_code,
-                name=fields[0],
-                source=RealtimeSource.AKSHARE_SINA,
-                price=price,
-                change_pct=change_pct,
-                change_amount=change_amount,
-                volume=safe_int(fields[8]),  # 成交量（股）
-                amount=safe_float(fields[9]),  # 成交额（元）
-                open_price=safe_float(fields[1]),
-                high=safe_float(fields[4]),
-                low=safe_float(fields[5]),
-                pre_close=pre_close,
-            )
-            
+            quote = parse_sina_quote(stock_code, fields)
+
             logger.info(
                 f"[Realtime-Sina] {stock_code} {quote.name}: endpoint={SINA_REALTIME_ENDPOINT}, "
                 f"price={quote.price}, change={quote.change_pct}, volume={quote.volume}, elapsed={api_elapsed:.2f}s"
@@ -1506,35 +1597,8 @@ class AkshareFetcher(BaseFetcher):
             
             circuit_breaker.record_success(source_key)
             
-            # 腾讯数据字段顺序（完整）：
-            # 1:名称 2:代码 3:最新价 4:昨收 5:今开 6:成交量 7:外盘 8:内盘
-            # 9-28:买卖五档 30:时间戳 31:涨跌额 32:涨跌幅(%) 33:最高 34:最低 35:收盘/成交量/成交额
-            # 36:成交量(口径随 payload 变化) 37:成交额(万) 38:换手率(%) 39:市盈率 43:振幅(%)
-            # 44:流通市值(亿) 45:总市值(亿) 46:市净率 47:涨停价 48:跌停价 49:量比
-            # 使用 realtime_types.py 中的统一转换函数
-            amount = _parse_tencent_amount(fields)
-            quote = UnifiedRealtimeQuote(
-                code=stock_code,
-                name=fields[1] if len(fields) > 1 else "",
-                source=RealtimeSource.TENCENT,
-                price=safe_float(fields[3]),
-                change_pct=safe_float(fields[32]),
-                change_amount=safe_float(fields[31]) if len(fields) > 31 else None,
-                volume=_normalize_tencent_volume(fields),
-                amount=amount,
-                open_price=safe_float(fields[5]),
-                high=safe_float(fields[33]) if len(fields) > 33 else None,  # 修正：字段 33 是最高价
-                low=safe_float(fields[34]) if len(fields) > 34 else None,  # 修正：字段 34 是最低价
-                pre_close=safe_float(fields[4]),
-                turnover_rate=safe_float(fields[38]) if len(fields) > 38 else None,
-                amplitude=safe_float(fields[43]) if len(fields) > 43 else None,
-                volume_ratio=safe_float(fields[49]) if len(fields) > 49 else None,  # 量比
-                pe_ratio=safe_float(fields[39]) if len(fields) > 39 else None,  # 市盈率
-                pb_ratio=safe_float(fields[46]) if len(fields) > 46 else None,  # 市净率
-                circ_mv=safe_float(fields[44]) * 100000000 if len(fields) > 44 and fields[44] else None,  # 流通市值(亿->元)
-                total_mv=safe_float(fields[45]) * 100000000 if len(fields) > 45 and fields[45] else None,  # 总市值(亿->元)
-            )
-            
+            quote = parse_tencent_quote(stock_code, fields)
+
             logger.info(
                 f"[Realtime-Tencent] {stock_code} {quote.name}: endpoint={TENCENT_REALTIME_ENDPOINT}, "
                 f"price={quote.price}, change={quote.change_pct}%, volume_ratio={quote.volume_ratio}, "
@@ -1986,70 +2050,8 @@ class AkshareFetcher(BaseFetcher):
         return result
 
     def get_main_indices(self, region: str = "cn") -> Optional[List[Dict[str, Any]]]:
-        """
-        获取主要指数实时行情 (新浪接口)，仅支持 A 股
-        """
-        if region != "cn":
-            return None
-        import akshare as ak
-
-        # 主要指数代码映射
-        indices_map = {
-            'sh000001': '上证指数',
-            'sz399001': '深证成指',
-            'sz399006': '创业板指',
-            'sh000688': '科创50',
-            'sh000016': '上证50',
-            'sh000300': '沪深300',
-        }
-
-        try:
-            self._set_random_user_agent()
-            self._enforce_rate_limit()
-
-            # 使用 akshare 获取指数行情（新浪财经接口）
-            df = ak.stock_zh_index_spot_sina()
-
-            results = []
-            if df is not None and not df.empty:
-                for code, name in indices_map.items():
-                    # 查找对应指数
-                    row = df[df['代码'] == code]
-                    if row.empty:
-                        # 尝试带前缀查找
-                        row = df[df['代码'].str.contains(code)]
-
-                    if not row.empty:
-                        row = row.iloc[0]
-                        current = safe_float(row.get('最新价', 0))
-                        prev_close = safe_float(row.get('昨收', 0))
-                        high = safe_float(row.get('最高', 0))
-                        low = safe_float(row.get('最低', 0))
-
-                        # 计算振幅
-                        amplitude = 0.0
-                        if prev_close > 0:
-                            amplitude = (high - low) / prev_close * 100
-
-                        results.append({
-                            'code': code,
-                            'name': name,
-                            'current': current,
-                            'change': safe_float(row.get('涨跌额', 0)),
-                            'change_pct': safe_float(row.get('涨跌幅', 0)),
-                            'open': safe_float(row.get('今开', 0)),
-                            'high': high,
-                            'low': low,
-                            'prev_close': prev_close,
-                            'volume': safe_float(row.get('成交量', 0)),
-                            'amount': safe_float(row.get('成交额', 0)),
-                            'amplitude': amplitude,
-                        })
-            return results
-
-        except Exception as e:
-            logger.error(f"[Akshare] Failed to fetch main index quotes: {e}")
-            return None
+        """Fetch the registered A-share indices in one bounded Sina request."""
+        return fetch_main_index_quotes("sina") if region == "cn" else None
 
     def get_market_stats(self, *, allow_cache: bool = True) -> Optional[Dict[str, Any]]:
         """
@@ -2085,7 +2087,8 @@ class AkshareFetcher(BaseFetcher):
                 elapsed,
             )
             if df is not None and not df.empty:
-                return self._calc_market_stats(df)
+                stats = self._calc_market_stats(df)
+                return {**stats, **market_stats_metadata(df.to_dict("records"), source="eastmoney")} if stats else None
             logger.warning(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
                 "api=ak.stock_zh_a_spot_em action=parse status=empty"
@@ -2128,7 +2131,8 @@ class AkshareFetcher(BaseFetcher):
                 elapsed,
             )
             if df is not None and not df.empty:
-                return self._calc_market_stats(df)
+                stats = self._calc_market_stats(df)
+                return {**stats, **market_stats_metadata(df.to_dict("records"), source="sina")} if stats else None
             logger.warning(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
                 "api=ak.stock_zh_a_spot action=parse status=empty"

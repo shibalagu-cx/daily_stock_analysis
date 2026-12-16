@@ -21,6 +21,8 @@ from unittest.mock import MagicMock, patch, PropertyMock
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any
 
+from data_provider.realtime_types import UnifiedRealtimeQuote
+
 from tests.litellm_stub import ensure_litellm_stub
 
 ensure_litellm_stub()
@@ -1553,6 +1555,15 @@ class TestPipelineSkillRegistration(unittest.TestCase):
 class TestPipelineRouting(unittest.TestCase):
     """Test that analyze_stock routes to agent mode when config.agent_mode is True."""
 
+    def setUp(self):
+        # Routing/name tests do not exercise live RSS or social sentiment sources.
+        intel = patch("src.core.pipeline.StockAnalysisPipeline._load_persisted_intelligence_context", return_value="")
+        social = patch("src.core.pipeline.SocialSentimentService")
+        intel.start()
+        social.start().return_value.is_available = False
+        self.addCleanup(intel.stop)
+        self.addCleanup(social.stop)
+
     def test_agent_mode_routes_to_agent(self):
         """When agent_mode=True, analyze_stock should call _analyze_with_agent."""
         with patch('src.core.pipeline.get_config') as mock_config, \
@@ -1690,6 +1701,15 @@ class TestPipelineRouting(unittest.TestCase):
 class TestAnalyzeWithAgentStockName(unittest.TestCase):
     """Test stock-name handling in _analyze_with_agent."""
 
+    def setUp(self):
+        # Routing/name tests do not exercise live RSS or social sentiment sources.
+        intel = patch("src.core.pipeline.StockAnalysisPipeline._load_persisted_intelligence_context", return_value="")
+        social = patch("src.core.pipeline.SocialSentimentService")
+        intel.start()
+        social.start().return_value.is_available = False
+        self.addCleanup(intel.stop)
+        self.addCleanup(social.stop)
+
     def test_analyze_with_agent_keeps_high_score_hold_action_consistent_across_outputs(self):
         """A high-score hold may align to buy, and every public output must use that action."""
         with patch('src.core.pipeline.get_config') as mock_config, \
@@ -1763,7 +1783,9 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
                 report_type=ReportType.SIMPLE,
                 query_id="q-review-hold-to-buy",
                 stock_name="贵州茅台",
-                realtime_quote=None,
+                realtime_quote=UnifiedRealtimeQuote(
+                    code="600519", quality_verification={"status": "verified"},
+                ),
                 chip_data=None,
             )
 
@@ -1875,7 +1897,9 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
                 report_type=ReportType.SIMPLE,
                 query_id="q-review-ambiguous-action",
                 stock_name="贵州茅台",
-                realtime_quote=None,
+                realtime_quote=UnifiedRealtimeQuote(
+                    code="600519", quality_verification={"status": "verified"},
+                ),
                 chip_data=None,
             )
 
@@ -2082,7 +2106,10 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
                 report_type=ReportType.SIMPLE,
                 query_id="q-agent-stability",
                 stock_name="恩捷股份",
-                realtime_quote={"price": 30.4, "change_pct": -2.1},
+                realtime_quote=UnifiedRealtimeQuote(
+                    code="002812", price=30.4, change_pct=-2.1,
+                    quality_verification={"status": "verified"},
+                ),
                 chip_data=None,
                 fundamental_context=fundamental_context,
                 trend_result=trend_result,
@@ -2090,9 +2117,9 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
 
             self.assertIsNotNone(result)
             self.assertEqual(result.decision_type, "hold")
-            self.assertEqual(result.operation_advice, "洗盘观察")
+            self.assertEqual(result.operation_advice, "观望")
             self.assertEqual(result.dashboard.get("decision_type"), "hold")
-            self.assertEqual(result.dashboard.get("operation_advice"), "洗盘观察")
+            self.assertEqual(result.dashboard.get("operation_advice"), "观望")
             self.assertEqual(result.dashboard.get("sentiment_score"), result.sentiment_score)
             explanation = result.dashboard["agent_disagreement_explanation"]
             self.assertEqual(explanation["risk_control"]["post_risk_signal"], "sell")
@@ -2218,7 +2245,9 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
                 report_type=ReportType.SIMPLE,
                 query_id="q-agent-phase-integrity",
                 stock_name="贵州茅台",
-                realtime_quote=None,
+                realtime_quote=UnifiedRealtimeQuote(
+                    code="600519", quality_verification={"status": "verified"},
+                ),
                 chip_data=None,
                 market_phase_context=phase_context,
                 market_phase_summary=phase_summary,

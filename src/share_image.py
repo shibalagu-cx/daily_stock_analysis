@@ -1238,6 +1238,8 @@ def _stock_data_from_payload(
         if value:
             payload_sniper.append((label, value, tone))
     poster.sniper = _merge_metrics(poster.sniper, payload_sniper)
+    if _nested_mapping(_nested_mapping(dashboard, "data_perspective"), "price_sanity").get("suppressed"):
+        poster.sniper = []
 
     catalysts = intelligence.get("positive_catalysts")
     risks = intelligence.get("risk_alerts")

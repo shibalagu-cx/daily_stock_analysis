@@ -40,6 +40,12 @@ class TencentFetcher(BaseFetcher):
     def __init__(self) -> None:
         self.priority = _read_tencent_priority()
 
+    def get_main_indices(self, region: str = "cn") -> Optional[list[dict[str, Any]]]:
+        if region != "cn":
+            return None
+        from .akshare_fetcher import fetch_main_index_quotes
+        return fetch_main_index_quotes("tencent")
+
     def _fetch_raw_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
         symbol = _to_tencent_symbol(stock_code)
         if not symbol:

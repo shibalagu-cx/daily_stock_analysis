@@ -16,12 +16,20 @@
 
 import logging
 import time
+import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from threading import RLock
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, Union
 from enum import Enum
 
 logger = logging.getLogger(__name__)
+
+CN_MAIN_INDICES = {
+    "sh000001": "上证指数", "sz399001": "深证成指", "sz399006": "创业板指",
+    "sh000688": "科创50", "sh000016": "上证50", "sh000300": "沪深300",
+}
 
 
 # ============================================
@@ -62,7 +70,7 @@ def safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
         # 使用 math.isnan 而不是 pd.isna，避免强制依赖 pandas
         import math
         try:
-            if math.isnan(float(val)):
+            if not math.isfinite(float(val)):
                 return default
         except (ValueError, TypeError):
             pass
@@ -91,7 +99,80 @@ def safe_int(val: Any, default: Optional[int] = None) -> Optional[int]:
     return default
 
 
+def provider_session_metadata(*, date_value=None, time_value=None, timestamp_value=None,
+                              timezone_name="Asia/Shanghai") -> Dict[str, str]:
+    """Normalize provider dates only; never substitute the receipt date or time."""
+    def text(value):
+        value = str(value).strip() if value is not None else ""
+        return "" if value.lower() in {"", "nan", "nat", "none", "-"} else value
+
+    raw_date, raw_time, raw_stamp = map(text, (date_value, time_value, timestamp_value))
+    result = {}
+    if raw_date:
+        try:
+            result["quote_date"] = datetime.fromisoformat(raw_date).date().isoformat()
+        except ValueError:
+            return result
+    stamp = raw_stamp or (f"{raw_date}T{raw_time}" if raw_date and raw_time else "")
+    if not stamp:
+        return result
+    try:
+        if re.fullmatch(r"\d{14}", stamp):
+            parsed = datetime.strptime(stamp, "%Y%m%d%H%M%S")
+        elif re.fullmatch(r"\d{8}|\d{4}-\d{2}-\d{2}", stamp):
+            result.setdefault("quote_date", datetime.fromisoformat(stamp).date().isoformat())
+            return result
+        else:
+            if not re.match(r"\d{4}-?\d{2}-?\d{2}[T ]", stamp):
+                return result
+            parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=ZoneInfo(timezone_name))
+        parsed = parsed.astimezone(ZoneInfo(timezone_name))
+        result.setdefault("quote_date", parsed.date().isoformat())
+        result["provider_timestamp"] = parsed.isoformat()
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return result
+
+
+def market_stats_metadata(rows, *, source, snapshot_kind="realtime") -> Dict[str, Any]:
+    """Retain aggregate session evidence only when every input row supplies it."""
+    metadata = []
+    for row in rows:
+        # Suspended/zero-turnover rows are excluded by the statistics calculators;
+        # their last-traded timestamps must not date today's measured aggregate.
+        amount_key = next((key for key in ("amount", "成交额") if key in row), None)
+        if amount_key and safe_float(row[amount_key]) == 0:
+            continue
+        item = provider_session_metadata(
+            date_value=next((row[k] for k in ("quote_date", "trade_date", "日期") if row.get(k) is not None), None),
+            time_value=row.get("时间"),
+            timestamp_value=next((row[k] for k in ("provider_timestamp", "trade_time", "更新时间") if row.get(k) is not None), None),
+        )
+        metadata.append(item)
+    result = {"source": source, "snapshot_kind": snapshot_kind}
+    dates = {item.get("quote_date") for item in metadata}
+    if metadata and len(dates) == 1 and None not in dates:
+        result["quote_date"] = dates.pop()
+        stamps = [item.get("provider_timestamp") for item in metadata]
+        if all(stamps):
+            result["provider_timestamp"] = min(stamps)
+    return result
+
+
+def quote_source_identity(quote) -> str:
+    """Identify the underlying feed, including wrappers of the same provider."""
+    explicit = getattr(quote, "upstream_source", None)
+    raw = explicit or getattr(getattr(quote, "source", None), "value", getattr(quote, "source", ""))
+    if not isinstance(raw, str):
+        return ""
+    return {"akshare_sina": "sina", "akshare_em": "eastmoney", "efinance": "eastmoney",
+            "akshare_qq": "tencent"}.get(raw.lower(), raw.lower())
+
+
 class RealtimeSource(Enum):
+    DAILY_CLOSE = "daily_close"     # A completed daily bar, never a realtime timestamp.
     """实时行情数据源"""
     EFINANCE = "efinance"           # 东方财富（efinance库）
     AKSHARE_EM = "akshare_em"       # 东方财富（akshare库）
@@ -132,6 +213,9 @@ class UnifiedRealtimeQuote:
     market: Optional[str] = None                 # 市场标签（cn/hk/us/jp/kr/tw）
     currency: Optional[str] = None               # 报价币种（JPY/KRW/TWD/USD/HKD/CNY 等）
     data_quality: Optional[str] = None           # ok/partial/unavailable
+    quality_verification: Optional[Dict[str, Any]] = None
+    upstream_source: Optional[str] = None        # Underlying feed, distinct from wrapper identity
+    snapshot_kind: Optional[str] = None
     missing_fields: Optional[list[str]] = None   # provider 缺失的关键字段
     
     # === 核心价格数据（几乎所有源都有）===
@@ -162,6 +246,7 @@ class UnifiedRealtimeQuote:
     change_60d: Optional[float] = None      # 60日涨跌幅(%)
     high_52w: Optional[float] = None        # 52周最高
     low_52w: Optional[float] = None         # 52周最低
+    field_sources: Optional[Dict[str, Any]] = None  # Per-field session evidence for supplemented values.
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典（过滤 None 值）"""
@@ -173,7 +258,7 @@ class UnifiedRealtimeQuote:
         # 只添加非 None 的字段
         optional_fields = [
             'fetched_at', 'provider_timestamp', 'quote_date', 'is_stale', 'stale_seconds',
-            'fallback_from', 'market', 'currency', 'data_quality', 'missing_fields',
+            'fallback_from', 'market', 'currency', 'data_quality', 'missing_fields', 'quality_verification', 'upstream_source', 'snapshot_kind', 'field_sources',
             'price', 'change_pct', 'change_amount', 'volume', 'amount',
             'volume_ratio', 'turnover_rate', 'amplitude',
             'open_price', 'high', 'low', 'pre_close',

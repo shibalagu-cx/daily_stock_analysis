@@ -18,7 +18,7 @@
 
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from enum import Enum
 
 import pandas as pd
@@ -49,6 +49,8 @@ class VolumeStatus(Enum):
     SHRINK_VOLUME_UP = "缩量上涨"      # 无量上涨
     SHRINK_VOLUME_DOWN = "缩量回调"    # 缩量回调（好）
     NORMAL = "量能正常"
+    PARTIAL = "盘中量能待确认"
+    UNAVAILABLE = "量能数据不足"
 
 
 class BuySignal(Enum):
@@ -104,8 +106,8 @@ class TrendAnalysisResult:
     bias_ma20: float = 0.0
     
     # 量能分析
-    volume_status: VolumeStatus = VolumeStatus.NORMAL
-    volume_ratio_5d: float = 0.0     # 当日成交量/5日均量
+    volume_status: VolumeStatus = VolumeStatus.UNAVAILABLE
+    volume_ratio_5d: Optional[float] = None     # Completed-session volume / previous 5-session mean.
     volume_trend: str = ""           # 量能趋势描述
     
     # 支撑压力
@@ -401,14 +403,32 @@ class StockTrendAnalyzer:
         
         偏好：缩量回调 > 放量上涨 > 缩量上涨 > 放量下跌
         """
-        if len(df) < 5:
+        if df.empty:
             return
         
         latest = df.iloc[-1]
-        vol_5d_avg = df['volume'].iloc[-6:-1].mean()
+        partial = latest.get('is_partial_bar', False)
+        if pd.notna(partial) and bool(partial):
+            result.volume_status = VolumeStatus.PARTIAL
+            result.volume_ratio_5d = None
+            result.volume_trend = "盘中累计量不可与历史全天量直接比较，等待完整交易日确认"
+            return
+        history = pd.to_numeric(df['volume'].iloc[-6:-1], errors='coerce')
+        current = pd.to_numeric(latest['volume'], errors='coerce')
+        if (len(history) < 5 or not np.isfinite(history).all() or (history < 0).any()
+                or not np.isfinite(current) or current < 0 or history.mean() <= 0):
+            result.volume_status = VolumeStatus.UNAVAILABLE
+            result.volume_ratio_5d = None
+            result.volume_trend = "缺少完整可比量能数据，不确认缩量或放量"
+            return
+        vol_5d_avg = history.mean()
         
         if vol_5d_avg > 0:
             result.volume_ratio_5d = float(latest['volume']) / vol_5d_avg
+        if current == 0:
+            result.volume_status = VolumeStatus.UNAVAILABLE
+            result.volume_trend = "当前无成交，不以零成交量确认缩量回调"
+            return
         
         # 判断价格变化
         prev_close = df.iloc[-2]['close']
@@ -428,7 +448,7 @@ class StockTrendAnalyzer:
                 result.volume_trend = "缩量上涨，上攻动能不足"
             else:
                 result.volume_status = VolumeStatus.SHRINK_VOLUME_DOWN
-                result.volume_trend = "缩量回调，洗盘特征明显（好）"
+                result.volume_trend = "缩量回调，趋势与支撑有效性仍需确认"
         else:
             result.volume_status = VolumeStatus.NORMAL
             result.volume_trend = "量能正常"
@@ -658,12 +678,14 @@ class StockTrendAnalyzer:
             VolumeStatus.NORMAL: 10,
             VolumeStatus.SHRINK_VOLUME_UP: 6,     # 无量上涨较差
             VolumeStatus.HEAVY_VOLUME_DOWN: 0,    # 放量下跌最差
+            VolumeStatus.PARTIAL: 0,            # Unfinished bars do not earn full-session volume points.
+            VolumeStatus.UNAVAILABLE: 0,
         }
         vol_score = volume_scores.get(result.volume_status, 8)
         score += vol_score
 
         if result.volume_status == VolumeStatus.SHRINK_VOLUME_DOWN:
-            reasons.append("✅ 缩量回调，主力洗盘")
+            reasons.append("✅ 完整交易日缩量回调，支撑有效性待确认")
         elif result.volume_status == VolumeStatus.HEAVY_VOLUME_DOWN:
             risks.append("⚠️ 放量下跌，注意风险")
 
@@ -764,7 +786,7 @@ class StockTrendAnalyzer:
             f"   MA20: {result.ma20:.2f} (乖离 {result.bias_ma20:+.2f}%)",
             f"",
             f"📊 量能分析: {result.volume_status.value}",
-            f"   量比(vs5日): {result.volume_ratio_5d:.2f}",
+            f"   量比(vs5日): {format(result.volume_ratio_5d, '.2f') if result.volume_ratio_5d is not None else 'N/A'}",
             f"   量能趋势: {result.volume_trend}",
             f"",
             f"📈 MACD指标: {result.macd_status.value}",

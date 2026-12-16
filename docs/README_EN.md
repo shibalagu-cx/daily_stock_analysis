@@ -31,6 +31,8 @@ English | [简体中文](../README.md) | [繁體中文](README_CHT.md)
 
 </div>
 
+This branch includes an opt-in [daily trading workflow](analysis-quality.md#自选股交易卡与每日荐股): watchlist execution plans, up to five Shanghai/Shenzhen main-board or ChiNext candidates with a sub-CNY-10 preference, internal news analysis and a short market digest. Cards show conditional entry, stop, profit target and exit guidance. After close, missing Tushare daily bars or valuations can fall back one session for nomination only. The card labels the earlier screening date. Final quotes still require two independent sources for the expected session. Sina reads up to three pages concurrently. Typed prices take precedence over legacy text. A withheld target cannot generate a reward/risk ratio. Candidates need at least 1:1 after simulated CNY 0.01 slippage on each side, before fees. Intraday quotes use the current session. An undated Sina snapshot may nominate candidates only. Publication requires independent quote verification for the expected session and a price within 1% of the undated snapshot. Failed screening is reported separately from zero qualifying picks. Chinese swing plans filter narrow stops and targets using tick floors and ATR20 when available. Watchlist cards keep verified observations when an entry or stop is missing. Stop distance is limited to 8% of entry and twice ATR20 when available. Up to 20 preliminary names undergo trend ranking, with a two-name cap per known industry. After initial review, up to four replacements may run within the available worker and time budget, with at most five published. Scheduled WeChat delivery checks require all pages and a complete stock batch.
+
 > [!TIP]
 > 🔎 **Need stock ideas?** Open-source [AlphaSift](https://github.com/ZhuLinsen/alphasift): daily picks + strategy tracking → [**Today's picks (no install)**](https://alphasift.zhulinsen.tech/?lang=en&utm_source=dsa_readme)
 
@@ -312,3 +314,6 @@ If you use or build on this project, attribution with a link back to this reposi
 ## ⚠️ Disclaimer
 
 This project is for informational and educational purposes only. AI-generated analysis is not investment advice. Stock market investing involves risk; do your own research and consult a licensed financial advisor when needed.
+
+
+Scheduled news windows, financial timeouts, data verification and complete WeChat reports: [configuration and offline checks](analysis-quality.md#offline-verification--english-configuration-notes).
